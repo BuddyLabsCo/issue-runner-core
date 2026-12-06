@@ -128,6 +128,7 @@ async function reviewNoChange(
             "inspect_no_change_review",
             `ticket:${progress.ticket}`,
             () => input.git.inspect(progress),
+            { gateExemption: "observation" },
           ),
           noChange.assessment,
         );
@@ -162,8 +163,11 @@ async function reviewNoChange(
           );
         return verifyHandoffWorkspace(
           progress,
-          await read("inspect_no_change_fix", `ticket:${progress.ticket}`, () =>
-            input.git.inspect(progress),
+          await read(
+            "inspect_no_change_fix",
+            `ticket:${progress.ticket}`,
+            () => input.git.inspect(progress),
+            { gateExemption: "observation" },
           ),
           result,
         );

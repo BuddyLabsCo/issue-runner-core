@@ -11,6 +11,19 @@ import type { RunScope } from "./run/scope.ts";
 
 export const checkpointVersion = 2;
 
+export function executionCheckpointPath(
+  directory: string,
+  inputHash: string,
+  number: number,
+  documentation = false,
+): string {
+  return path.join(
+    directory,
+    "recovery",
+    `${inputHash}-${documentation ? "document-" : ""}${number}.json`,
+  );
+}
+
 export function sameRepositoryName(value: unknown, expected: string): boolean {
   return (
     typeof value === "string" &&

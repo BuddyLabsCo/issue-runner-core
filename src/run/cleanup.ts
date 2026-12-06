@@ -62,8 +62,11 @@ export function executionAdapter(input: {
       ),
     async closeResidual() {
       for (const handle of owned)
-        await read("cleanup_tab", `ticket:${progress.ticket}`, () =>
-          adapter.closeSession(handle),
+        await read(
+          "cleanup_tab",
+          `ticket:${progress.ticket}`,
+          () => adapter.closeSession(handle),
+          { gateExemption: "cleanup" },
         );
     },
   };
@@ -179,23 +182,33 @@ export async function cleanupExecution(input: {
       (input.retainWorktree && resource.worktree === progress.worktree)
     )
       continue;
-    await read("cleanup_worktree", resource.worktree, async () => {
-      await git.cleanupWorktree({
-        checkout: loaded.config.checkout,
-        worktree: resource.worktree,
-        branch: resource.branch,
-        headSha: resource.headSha,
-      });
-      cleanup.worktrees.push(resource.worktree);
-      await persist();
-    });
+    await read(
+      "cleanup_worktree",
+      resource.worktree,
+      async () => {
+        await git.cleanupWorktree({
+          checkout: loaded.config.checkout,
+          worktree: resource.worktree,
+          branch: resource.branch,
+          headSha: resource.headSha,
+        });
+        cleanup.worktrees.push(resource.worktree);
+        await persist();
+      },
+      { gateExemption: "cleanup" },
+    );
   }
   for (const file of files) {
     if (cleanup.files.includes(file)) continue;
-    await read("cleanup_handoff", file, async () => {
-      await rm(file, { force: true });
-      cleanup.files.push(file);
-      await persist();
-    });
+    await read(
+      "cleanup_handoff",
+      file,
+      async () => {
+        await rm(file, { force: true });
+        cleanup.files.push(file);
+        await persist();
+      },
+      { gateExemption: "cleanup" },
+    );
   }
 }

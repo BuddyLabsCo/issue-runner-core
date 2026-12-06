@@ -1,12 +1,24 @@
-import path from "node:path";
 import type { runStandalone } from "./standalone.ts";
 import { scopeOperator } from "./operations.ts";
-import type { IssueContext, PauseDetails, Stage } from "../adapter.ts";
-import type { ImplementationProgress, StageProgress } from "../recovery.ts";
+import type { IssueContext, PauseDetails } from "../adapter.ts";
+import {
+  executionCheckpointPath,
+  type ImplementationProgress,
+  type RepairProgress,
+  type StageProgress,
+} from "../recovery.ts";
+import { stageDetails, stageForPhase } from "../agent/stage.ts";
+
+export interface RepairPauseContext {
+  progress: ImplementationProgress;
+  stage: "ci_repair" | "conflict_repair";
+  repair: RepairProgress;
+}
 
 export function issuePauseContext(
   number: number,
   progress?: ImplementationProgress,
+  activeRepair?: RepairPauseContext,
 ): {
   issue: IssueContext;
   references: Pick<PauseDetails, "pullRequest" | "handoffPath">;
@@ -15,45 +27,34 @@ export function issuePauseContext(
   if (!progress) return { issue, references: {} };
   issue.executionId = progress.execution_id;
   issue.worktree = progress.worktree;
-  const stages: Partial<Record<ImplementationProgress["phase"], Stage>> = {
-    probing: progress.purpose ?? "implement",
-    implementing: "implement",
-    implementation_completed: "implement",
-    documenting: "documentation",
-    documentation_completed: "documentation",
-    reviewing: "review",
-    review_completed: "review",
-    fixing_review: "fix_review",
-    fix_review_completed: "fix_review",
-    repairing_ci: "ci_repair",
-    ci_repair_completed: "ci_repair",
-    repairing_conflict: "conflict_repair",
-    conflict_repair_completed: "conflict_repair",
-  };
-  const stage = stages[progress.phase];
-  const repair =
-    stage === "ci_repair"
-      ? progress.publication?.ciRepair?.attempts.at(-1)
-      : stage === "conflict_repair"
-        ? progress.publication?.conflictRepair?.attempts.at(-1)
-        : undefined;
-  const active: StageProgress<unknown> | undefined =
-    repair ??
-    (stage === "review"
-      ? (progress.noChange?.review ?? progress.reviews?.at(-1))
-      : stage === "fix_review"
-        ? (progress.noChange?.fix ?? progress.reviews?.at(-1)?.fix)
-        : progress);
+  const stage = activeRepair?.stage ?? stageForPhase(progress);
+  let active: StageProgress<unknown> | undefined = progress;
+  let native = progress.roles[progress.purpose ?? "implement"]?.sessionid;
+  switch (stage) {
+    case "ci_repair":
+    case "conflict_repair": {
+      const repair =
+        activeRepair?.repair ??
+        progress.publication?.[
+          stage === "ci_repair" ? "ciRepair" : "conflictRepair"
+        ]?.attempts.at(-1);
+      active = repair;
+      native = repair?.sessionid;
+      if (repair) issue.worktree = repair.worktree;
+      break;
+    }
+    case "review":
+      active = progress.noChange?.review ?? progress.reviews?.at(-1);
+      native = progress.roles.review?.sessionid;
+      break;
+    case "fix_review":
+      active = progress.noChange?.fix ?? progress.reviews?.at(-1)?.fix;
+      break;
+  }
   if (stage) {
     issue.stage = stage;
-    const native =
-      repair?.sessionid ??
-      progress.roles[
-        stage === "review" ? "review" : (progress.purpose ?? "implement")
-      ]?.sessionid;
     if (native) issue.nativeSessionReference = native;
     if (active?.assignmentId) issue.assignmentId = active.assignmentId;
-    if (repair) issue.worktree = repair.worktree;
   }
   const pr = progress.publication?.pullRequest;
   const handoffPath = active?.invocation?.path ?? active?.probe?.path;
@@ -80,12 +81,22 @@ export function scopeIssue(
   const { context, number } = input;
   const current = () =>
     context.retained?.get(
-      path.join(
+      executionCheckpointPath(
         input.loaded.directory,
-        "recovery",
-        `${context.inputHash}-${input.documentation ? "document-" : ""}${number}.json`,
+        context.inputHash,
+        number,
+        input.documentation,
       ),
     );
+  let repairContext: RepairPauseContext | undefined;
+  const pauseContext = () => {
+    const progress = current();
+    return issuePauseContext(
+      number,
+      progress,
+      repairContext?.progress === progress ? repairContext : undefined,
+    );
+  };
   const operator = scopeOperator(
     context.operator,
     input.documentation
@@ -93,19 +104,26 @@ export function scopeIssue(
       : `Issue #${number}`,
     () => {
       const p = current();
-      return `Issue #${number} ${p?.phase ?? (input.documentation ? "documentation" : "implement")}${p?.publication ? ` publication ${p.publication.phase}` : ""}`;
+      const phase =
+        repairContext && repairContext.progress === p
+          ? stageDetails[repairContext.stage].phase
+          : p?.phase;
+      return `Issue #${number} ${phase ?? (input.documentation ? "documentation" : "implement")}${p?.publication ? ` publication ${p.publication.phase}` : ""}`;
     },
     () => ({
       kind: "issue",
-      issue: issuePauseContext(number, current()).issue,
+      issue: pauseContext().issue,
     }),
-    () => issuePauseContext(number, current()).references,
+    () => pauseContext().references,
   );
   return {
     ...input,
     context: {
       ...context,
       operator,
+      setRepairPauseContext: (value) => {
+        repairContext = value;
+      },
       advance: (action) =>
         operator.advance ? operator.advance(action) : action(),
     },

@@ -1,8 +1,19 @@
+import { stripVTControlCharacters } from "node:util";
 import type { PauseAction, WorkScope } from "../adapter.ts";
 import type { AuditEvent, AuditLog } from "../audit.ts";
 import type { TerminalConfirmations } from "./confirmations.ts";
 import type { OperationProgress } from "../recovery.ts";
 import type { Clock, OperatorIO, RetryPolicy } from "./contracts.ts";
+
+export function sanitizePauseText(message: string): string {
+  return stripVTControlCharacters(message)
+    .replace(/https?:\/\/[^\s/@]+@/giu, "https://[redacted]@")
+    .replace(/(?:gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+)/giu, "[redacted]")
+    .replace(
+      /(Bearer\s+|(?:token|password|secret)=)[^\s&]+/giu,
+      "$1[redacted]",
+    );
+}
 
 export class OperatorCancelled extends Error {}
 export class PauseInvalidated extends Error {}
@@ -42,6 +53,7 @@ export async function cancellableOperation<T>(
 
 export interface OperationOptions<T> {
   operator?: OperatorIO;
+  gateExemption?: "observation" | "persistence" | "cleanup";
   retry?: "automatic" | "manual" | "never";
   auditResult?: (result: T) => "succeeded" | "skipped";
   reconcile?: () => Promise<

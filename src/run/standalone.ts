@@ -5,6 +5,7 @@ import type { LoadedProject } from "../config.ts";
 import { integrateImplementation } from "./integration.ts";
 import {
   checkpointVersion,
+  executionCheckpointPath,
   saveProgress,
   type ImplementationProgress,
 } from "../recovery.ts";
@@ -86,6 +87,7 @@ async function executeStandalone(
       "inspect_implementation",
       `ticket:${number}`,
       () => context.git.inspect(progress),
+      { gateExemption: "observation" },
     );
     const verified = verifyHandoffWorkspace(progress, evidence, result);
     if (
@@ -98,17 +100,21 @@ async function executeStandalone(
     progress.pr_body = result.pr_body;
     return verified;
   };
-  const progressFile = path.join(
+  const progressFile = executionCheckpointPath(
     root,
-    "recovery",
-    `${context.inputHash}-${input.documentation ? "document-" : ""}${number}.json`,
+    context.inputHash,
+    number,
+    input.documentation,
   );
   // Cancellation must still retain known unsent work in the local checkpoint.
   const persist = (progress: ImplementationProgress) =>
     context.signal?.aborted
       ? saveProgress(progressFile, progress)
-      : read("save_implementation_checkpoint", `ticket:${number}`, () =>
-          saveProgress(progressFile, progress),
+      : read(
+          "save_implementation_checkpoint",
+          `ticket:${number}`,
+          () => saveProgress(progressFile, progress),
+          { gateExemption: "persistence" },
         );
   if (existsSync(progressFile)) context.retained?.set(progressFile, undefined);
   const restored = await restoreExecution({
@@ -243,6 +249,7 @@ async function executeStandalone(
         `close_${progress.phase.replace("_completed", "")}_tab`,
         `ticket:${number}`,
         close,
+        { gateExemption: "cleanup" },
       ),
     onPrimaryTab: (open) => {
       handoff.primaryTabOpen = open;

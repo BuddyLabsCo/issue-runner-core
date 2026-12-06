@@ -201,7 +201,7 @@ When using this enhancement with these overrides, add `--remote unix://` to both
 ## Troubleshooting
 ### Operator Pause
 
-Runner pauses when an operation needs a decision, such as exhausted API/Git retries, resource creation failure, uncertain command delivery, or rejected enhancement readiness. Inspect the reported target and any partial effects before pressing Enter to retry or continue. `q` or EOF cancels; Issue-scoped pauses also allow `s` to skip and retain that Issue's resources. Audit recovery retries logging only. Continuing an uncertain command does not replay it.
+Runner pauses when an operation needs a decision, such as exhausted API/Git retries, resource creation failure, uncertain command delivery, or rejected enhancement readiness. Inspect the reported target and any partial effects before responding. Press Enter for an unambiguous retry or restart, `c` for continue, or `s` to skip and retain an Issue only when the prompt allows it. `q` or EOF cancels the Run. Audit recovery retries logging only. Continuing an uncertain command does not replay it.
 
 ### Enhancement Pause
 

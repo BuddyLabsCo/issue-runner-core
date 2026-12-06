@@ -1,9 +1,9 @@
-import { stripVTControlCharacters } from "node:util";
 import { randomUUID } from "node:crypto";
 import type { PauseAction, PauseDetails, WorkScope } from "../adapter.ts";
 import type { OperatorIO } from "./contracts.ts";
 import {
   cancellableOperation,
+  sanitizePauseText,
   OperatorCancelled,
   PauseInvalidated,
   TicketSkipped,
@@ -19,14 +19,8 @@ export interface ConfirmationStatus {
   pending: readonly ConfirmationIdentity[];
 }
 
-interface ConfirmationRequest extends ConfirmationIdentity {
-  accepts(response: string): boolean;
-  signal?: AbortSignal;
-  details?: Omit<PauseDetails, "state">;
-}
-
 interface PendingConfirmation {
-  request: ConfirmationRequest;
+  details: Omit<PauseDetails, "state">;
   signal: AbortSignal;
   input: AbortController;
   finished: Promise<Error | undefined>;
@@ -49,16 +43,6 @@ function actionFor(
     );
     if (defaults.length === 1) return defaults[0];
   }
-}
-
-function sanitizePauseText(message: string): string {
-  return stripVTControlCharacters(message)
-    .replace(/https?:\/\/[^\s/@]+@/giu, "https://[redacted]@")
-    .replace(/(?:gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+)/giu, "[redacted]")
-    .replace(
-      /(Bearer\s+|(?:token|password|secret)=)[^\s&]+/giu,
-      "$1[redacted]",
-    );
 }
 
 class PauseResponseError extends Error {
@@ -97,24 +81,18 @@ export class TerminalConfirmations {
   }
 
   get status(): ConfirmationStatus {
-    const identities = this.pending.map(({ request }) => ({
-      id: request.id,
-      message: request.message,
+    const identities = this.pending.map(({ details }) => ({
+      id: details.pauseId,
+      message: details.message,
     }));
     return { active: identities[0], pending: identities.slice(1) };
   }
 
   get pauses(): PauseDetails[] {
-    return this.pending.flatMap(({ request }, index) =>
-      request.details
-        ? [
-            {
-              ...structuredClone(request.details),
-              state: index === 0 ? ("active" as const) : ("queued" as const),
-            },
-          ]
-        : [],
-    );
+    return this.pending.map(({ details }, index) => ({
+      ...structuredClone(details),
+      state: index === 0 ? "active" : "queued",
+    }));
   }
 
   open(
@@ -130,11 +108,8 @@ export class TerminalConfirmations {
       );
     const id = randomUUID();
     const message = sanitizePauseText(details.message);
-    return this.request({
-      id,
-      message,
-      accepts: () => false,
-      details: {
+    return this.enqueue(
+      {
         ...structuredClone(details),
         message,
         reason: {
@@ -143,8 +118,8 @@ export class TerminalConfirmations {
         },
         pauseId: id,
       },
-      ...(signal ? { signal } : {}),
-    });
+      signal,
+    );
   }
 
   respondToPause(
@@ -165,9 +140,9 @@ export class TerminalConfirmations {
         new PauseResponseError("RUN_CANCELLING", "Run is cancelling"),
       );
     const entry = this.pending.find(
-      ({ request }) => request.id === pauseId && request.details,
+      ({ details }) => details.pauseId === pauseId,
     );
-    const scope = entry?.request.details?.scope;
+    const scope = entry?.details.scope;
     if (
       !entry ||
       (scope?.kind === "issue" &&
@@ -179,7 +154,7 @@ export class TerminalConfirmations {
           "Pause is no longer unresolved",
         ),
       );
-    const actions = entry.request.details!.allowedActions;
+    const actions = entry.details.allowedActions;
     if (!actions.includes(action))
       return Promise.reject(
         new PauseResponseError(
@@ -239,8 +214,8 @@ export class TerminalConfirmations {
         this.skippedIssues.has(scope.issue.issueNumber)
       )
         throw new TicketSkipped(`skipped Issue #${scope.issue.issueNumber}`);
-      const blocked = this.pending.find(({ request }) => {
-        const paused = request.details?.scope;
+      const blocked = this.pending.find(({ details }) => {
+        const paused = details.scope;
         return (
           paused?.kind === "run" ||
           (paused?.kind === "issue" &&
@@ -267,7 +242,7 @@ export class TerminalConfirmations {
 
   invalidateIssue(number: number): void {
     for (const entry of [...this.pending]) {
-      const scope = entry.request.details?.scope;
+      const scope = entry.details.scope;
       if (scope?.kind !== "issue" || scope.issue.issueNumber !== number)
         continue;
       this.remove(entry);
@@ -275,9 +250,12 @@ export class TerminalConfirmations {
     }
   }
 
-  request(request: ConfirmationRequest): Promise<string | null> {
+  private enqueue(
+    details: Omit<PauseDetails, "state">,
+    requestSignal?: AbortSignal,
+  ): Promise<string | null> {
     const signal = AbortSignal.any(
-      request.signal ? [this.signal, request.signal] : [this.signal],
+      requestSignal ? [this.signal, requestSignal] : [this.signal],
     );
     if (signal.aborted)
       return Promise.reject(
@@ -292,7 +270,7 @@ export class TerminalConfirmations {
     return new Promise((resolve, reject) => {
       let finished!: (error?: Error) => void;
       const entry: PendingConfirmation = {
-        request,
+        details,
         signal,
         input: new AbortController(),
         finished: new Promise<Error | undefined>((done) => {
@@ -338,7 +316,7 @@ export class TerminalConfirmations {
     const entry = this.pending[0];
     if (!entry) return;
     this.reading = true;
-    const { request } = entry;
+    const { details } = entry;
     const signal = AbortSignal.any([entry.signal, entry.input.signal]);
     try {
       for (;;) {
@@ -346,19 +324,13 @@ export class TerminalConfirmations {
           () =>
             Promise.resolve().then(() => {
               signal.throwIfAborted();
-              return this.operator.pause(request.message, signal);
+              return this.operator.pause(details.message, signal);
             }),
           signal,
         );
-        if (request.details) {
-          const action = actionFor(response, request.details.allowedActions);
-          if (action && request.details.allowedActions.includes(action)) {
-            await this.respondToPause(this.runId, request.id, action);
-            return;
-          }
-        } else if (response === null || request.accepts(response)) {
-          this.remove(entry);
-          entry.resolve(response);
+        const action = actionFor(response, details.allowedActions);
+        if (action && details.allowedActions.includes(action)) {
+          await this.respondToPause(this.runId, details.pauseId, action);
           return;
         }
         this.operator.write("Unsupported input.");

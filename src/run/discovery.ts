@@ -4,6 +4,7 @@ import type { LoadedProject } from "../config.ts";
 import { nonempty, object, readHandoff } from "../agent/handoff.ts";
 import {
   checkpointVersion,
+  executionCheckpointPath,
   sameRepositoryName,
   saveProgress,
   type BatchProgress,
@@ -179,10 +180,10 @@ export async function eligibleIssueNumbers(input: {
     if (
       hasLabel &&
       !(await readHandoff(
-        path.join(
+        executionCheckpointPath(
           loaded.directory,
-          "recovery",
-          `${context.inputHash}-${child.number}.json`,
+          context.inputHash,
+          child.number,
         ),
       ))
     )
@@ -248,8 +249,11 @@ export async function selectIssueBatch(
       : {}),
   };
   if ((!recorded || recorded.completed) && batch.length > 0)
-    await read("save_batch_checkpoint", batchFile, () =>
-      saveProgress(batchFile, progress),
+    await read(
+      "save_batch_checkpoint",
+      batchFile,
+      () => saveProgress(batchFile, progress),
+      { gateExemption: "persistence" },
     );
   return {
     batch,
@@ -266,8 +270,11 @@ export async function selectIssueBatch(
       return progress.documentation;
     },
     complete: () =>
-      read("complete_batch_checkpoint", batchFile, () =>
-        saveProgress(batchFile, { ...progress, completed: true }),
+      read(
+        "complete_batch_checkpoint",
+        batchFile,
+        () => saveProgress(batchFile, { ...progress, completed: true }),
+        { gateExemption: "persistence" },
       ),
   };
 }

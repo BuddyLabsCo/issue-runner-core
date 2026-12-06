@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { getEventListeners, once } from "node:events";
 import test from "node:test";
 import { TerminalConfirmations } from "../../src/run/confirmations.ts";
+import { testPause } from "../support/pause.ts";
 import { deferred } from "../support/implementation-run.ts";
 
 await test("terminal confirmations retain FIFO order and the active request on unsupported input", async () => {
@@ -26,22 +27,15 @@ await test("terminal confirmations retain FIFO order and the active request on u
     },
     new AbortController().signal,
   );
-  const first = queue.request({
-    id: "first",
-    message: "First confirmation",
-    accepts: (response) => response === "",
-  });
-  const second = queue.request({
-    id: "second",
-    message: "Second confirmation",
-    accepts: (response) => response === "",
-  });
+  const first = testPause(queue, "First confirmation");
+  const second = testPause(queue, "Second confirmation");
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(queue.status, {
-    active: { id: "first", message: "First confirmation" },
-    pending: [{ id: "second", message: "Second confirmation" }],
-  });
-  answers[0]!.resolve("q");
+  assert.equal(queue.status.active?.message, "First confirmation");
+  assert.deepEqual(
+    queue.status.pending.map((item) => item.message),
+    ["Second confirmation"],
+  );
+  answers[0]!.resolve("s");
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(prompts, ["First confirmation", "First confirmation"]);
   assert.deepEqual(messages, ["Unsupported input."]);
@@ -91,37 +85,21 @@ await test("cancelling queued and active confirmations advances without Enter or
     },
     run.signal,
   );
-  const first = queue.request({
-    id: "active",
-    message: "Active",
-    accepts: () => true,
-    signal: active.signal,
-  });
-  const removed = queue.request({
-    id: "queued",
-    message: "Never displayed",
-    accepts: () => true,
-    signal: queued.signal,
-  });
-  const next = queue.request({
-    id: "next",
-    message: "Next",
-    accepts: () => true,
-  });
+  const first = testPause(queue, "Active", active.signal);
+  const removed = testPause(queue, "Never displayed", queued.signal);
+  const next = testPause(queue, "Next");
   await new Promise<void>((resolve) => setImmediate(resolve));
   const queuedCancelled = assert.rejects(removed, /queued ended/);
   queued.abort(new Error("queued ended"));
   await queuedCancelled;
   await assert.rejects(
-    queue.request({
-      id: "already-cancelled",
-      message: "Never admitted",
-      accepts: () => true,
-      signal: queued.signal,
-    }),
+    testPause(queue, "Never admitted", queued.signal),
     /queued ended/,
   );
-  assert.deepEqual(queue.status.pending, [{ id: "next", message: "Next" }]);
+  assert.deepEqual(
+    queue.status.pending.map((item) => item.message),
+    ["Next"],
+  );
   const activeCancelled = assert.rejects(first, /active ended/);
   active.abort(new Error("active ended"));
   await activeCancelled;
@@ -151,16 +129,8 @@ await test("Run cancellation rejects active and queued waits even when input nev
     },
     run.signal,
   );
-  const first = queue.request({
-    id: "active",
-    message: "Active",
-    accepts: () => true,
-  });
-  const second = queue.request({
-    id: "queued",
-    message: "Queued",
-    accepts: () => true,
-  });
+  const first = testPause(queue, "Active");
+  const second = testPause(queue, "Queued");
   await new Promise<void>((resolve) => setImmediate(resolve));
   const cancelled = Promise.all([
     assert.rejects(first, /Run ended/),
@@ -168,21 +138,17 @@ await test("Run cancellation rejects active and queued waits even when input nev
   ]);
   run.abort(new Error("Run ended"));
   await cancelled;
-  await assert.rejects(
-    queue.request({ id: "late", message: "Late", accepts: () => true }),
-    /Run ended/,
-  );
+  await assert.rejects(testPause(queue, "Late"), /Run ended/);
   assert.deepEqual(prompts, ["Active"]);
   assert.deepEqual(queue.status, { active: undefined, pending: [] });
   assert.deepEqual(getEventListeners(run.signal, "abort"), []);
 });
 
-await test("input failure and EOF release confirmation input without imposing Run cancellation", async () => {
+await test("input failure releases the prompt and EOF cancels unresolved Pauses", async () => {
   const run = new AbortController();
   const responses = [
     () => Promise.reject(new Error("input failed")),
     () => Promise.resolve(null),
-    () => Promise.resolve(""),
   ];
   const prompts: string[] = [];
   const queue = new TerminalConfirmations(
@@ -194,26 +160,20 @@ await test("input failure and EOF release confirmation input without imposing Ru
       },
     },
     run.signal,
+    "run",
+    () => run.abort(new Error("Run cancelled")),
   );
-  const failed = assert.rejects(
-    queue.request({ id: "failed", message: "Failed", accepts: () => true }),
-    /input failed/,
+  const failed = assert.rejects(testPause(queue, "Failed"), /input failed/);
+  const eof = testPause(queue, "EOF");
+  const queued = assert.rejects(
+    testPause(queue, "Never displayed"),
+    /operator cancelled/,
   );
-  const eof = queue.request({
-    id: "eof",
-    message: "EOF",
-    accepts: (response) => response === "",
-  });
-  const enter = queue.request({
-    id: "enter",
-    message: "Enter",
-    accepts: (response) => response === "",
-  });
   await failed;
-  assert.equal(await eof, null);
-  assert.equal(await enter, "");
-  assert.deepEqual(prompts, ["Failed", "EOF", "Enter"]);
-  assert.equal(run.signal.aborted, false);
+  assert.equal(await eof, "q");
+  await queued;
+  assert.deepEqual(prompts, ["Failed", "EOF"]);
+  assert.equal(run.signal.aborted, true);
   assert.deepEqual(getEventListeners(run.signal, "abort"), []);
 });
 
@@ -229,6 +189,7 @@ await test(
         `
         import assert from "node:assert/strict";
         import { TerminalConfirmations } from ${JSON.stringify(new URL("../../src/run/confirmations.ts", import.meta.url).href)};
+        import { testPause } from ${JSON.stringify(new URL("../support/pause.ts", import.meta.url).href)};
         import { TerminalOperator } from ${JSON.stringify(new URL("../../src/adapters/terminal.ts", import.meta.url).href)};
         class ObservedOperator extends TerminalOperator {
           pause(message, signal) {
@@ -242,11 +203,11 @@ await test(
         const active = new AbortController();
         const queued = new AbortController();
         const queue = new TerminalConfirmations(new ObservedOperator(), run.signal);
-        const first = queue.request({ id: "first", message: "First", accepts: () => true, signal: active.signal });
+        const first = testPause(queue, "First", active.signal);
         const firstCancelled = assert.rejects(first, /active ended/);
-        const second = queue.request({ id: "second", message: "Never displayed", accepts: () => true, signal: queued.signal });
+        const second = testPause(queue, "Never displayed", queued.signal);
         const secondCancelled = assert.rejects(second, /queued ended/);
-        const final = queue.request({ id: "final", message: "Final", accepts: (response) => response === "" });
+        const final = testPause(queue, "Final");
         queued.abort(new Error("queued ended"));
         setImmediate(() => active.abort(new Error("active ended")));
         await Promise.all([firstCancelled, secondCancelled]);

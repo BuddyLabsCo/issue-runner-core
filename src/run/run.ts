@@ -5,6 +5,7 @@ import {
   type RetainedEvidence,
 } from "./report.ts";
 import type { LoadedProject } from "../config.ts";
+import type { RepairPauseContext } from "./pause-context.ts";
 import type { TerminalConfirmations } from "./confirmations.ts";
 import type {
   Tracker,
@@ -50,6 +51,7 @@ export interface RunContext {
   operator: OperatorIO;
   advance?: <T>(action: () => Promise<T>) => Promise<T>;
   confirmations?: TerminalConfirmations;
+  setRepairPauseContext?: (value: RepairPauseContext | undefined) => void;
   git: GitWorkspace;
   adapter: PlatformAdapter;
   manualAdapter: PlatformAdapter;
@@ -224,13 +226,7 @@ async function executeProject(
       ...context,
       ...settings,
       action: () => {
-        // Persistence, accepting an observed Handoff and owned cleanup are not new dispatch.
-        if (
-          /^(?:save_.*_checkpoint|complete_batch_checkpoint|cleanup_.*|close_.*_tab|inspect_(?:implementation|review|review_fix|accumulated_fixes|no_change_review|no_change_fix|ci_repair|conflict_repair)|verify_native_identity)$/.test(
-            operation,
-          )
-        )
-          return action();
+        if (settings?.gateExemption) return action();
         return (settings?.operator ?? operator).advance!(action);
       },
       retryPolicy: loaded.config,

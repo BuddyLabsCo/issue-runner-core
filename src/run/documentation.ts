@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { nonempty, object, readHandoff } from "../agent/handoff.ts";
 import {
   checkpointVersion,
+  executionCheckpointPath,
   sameRepositoryName,
   saveProgress,
   type MaintenanceProgress,
@@ -38,10 +39,11 @@ export async function runDocumentation(
     issuePauseContext(
       issueNumber!,
       input.context.retained?.get(
-        path.join(
+        executionCheckpointPath(
           loaded.directory,
-          "recovery",
-          `${input.context.inputHash}-document-${issueNumber}.json`,
+          input.context.inputHash,
+          issueNumber!,
+          true,
         ),
       ),
     );
@@ -85,8 +87,11 @@ export async function runDocumentation(
   const persist = () =>
     context.signal?.aborted
       ? saveProgress(file, maintenance)
-      : read("save_maintenance_checkpoint", "document", () =>
-          saveProgress(file, maintenance),
+      : read(
+          "save_maintenance_checkpoint",
+          "document",
+          () => saveProgress(file, maintenance),
+          { gateExemption: "persistence" },
         );
   try {
     if (previous) {
@@ -212,10 +217,11 @@ export async function runDocumentation(
       };
     maintenance.phase = "delivered";
     await persist();
-    const executionFile = path.join(
+    const executionFile = executionCheckpointPath(
       loaded.directory,
-      "recovery",
-      `${context.inputHash}-document-${maintenance.ticket}.json`,
+      context.inputHash,
+      maintenance.ticket!,
+      true,
     );
     context.retained?.set(executionFile, undefined);
     const progress = await restoreExecution({
@@ -254,6 +260,7 @@ export async function runDocumentation(
             "save_implementation_checkpoint",
             `ticket:${maintenance.ticket}`,
             () => saveProgress(executionFile, progress),
+            { gateExemption: "persistence" },
           );
     await cleanupExecution({
       progress,
@@ -279,6 +286,7 @@ export async function runDocumentation(
       await restartUnrecoverable(
         context.operator,
         "Documentation Maintenance occurrence",
+        error.message,
         context.signal,
       );
       const archive = `${file}.${randomUUID()}.retained`;

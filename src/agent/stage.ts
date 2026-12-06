@@ -9,8 +9,12 @@ import type {
   StageProgress,
 } from "../recovery.ts";
 import type { Clock, OperatorIO, Ticket } from "../run/contracts.ts";
-import { OperatorCancelled, TicketSkipped } from "../run/operations.ts";
-import type { PlatformAdapter } from "../adapter.ts";
+import {
+  OperatorCancelled,
+  TicketSkipped,
+  sanitizePauseText,
+} from "../run/operations.ts";
+import type { PlatformAdapter, Stage } from "../adapter.ts";
 import { NativeConversation } from "./conversation.ts";
 import { readHandoff } from "./handoff.ts";
 import { probeReference, probeSession } from "./probe.ts";
@@ -43,7 +47,7 @@ export interface IssueStageContext {
   signal?: AbortSignal;
 }
 
-const stageDetails = {
+export const stageDetails = {
   documentation: {
     name: "documentation",
     phase: "documenting",
@@ -75,6 +79,16 @@ const stageDetails = {
     completed: "ci_repair_completed",
   },
 } as const;
+
+export function stageForPhase(
+  progress: ImplementationProgress,
+): Stage | undefined {
+  if (progress.phase === "probing") return progress.purpose ?? "implement";
+  return (Object.keys(stageDetails) as Stage[]).find((stage) => {
+    const { phase, completed } = stageDetails[stage];
+    return phase === progress.phase || completed === progress.phase;
+  });
+}
 
 export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
   input: IssueStageContext & {
@@ -140,7 +154,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
           Promise.resolve(
             verifyNativeIdentity(ref, expected, progress, input.runId),
           ),
-        { retry: "never" },
+        { retry: "never", gateExemption: "observation" },
       );
       const identity = nativeSession(profile, verified);
       if (repairRole) {
@@ -179,7 +193,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         if (!repairRole && role !== "review") input.onPrimaryTab?.(true);
       } catch (error) {
         const reason = `Agent Session launch is uncertain: ${String(error)}`;
-        operator.write(reason);
+        operator.write(sanitizePauseText(reason));
         signal?.throwIfAborted();
         throw new Error(`unable to recover: ${reason}`, { cause: error });
       }
@@ -330,7 +344,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     }
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("unable to recover"))
-      operator.write(error.message);
+      operator.write(sanitizePauseText(error.message));
     throw error;
   } finally {
     conversation.revoke();

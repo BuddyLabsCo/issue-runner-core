@@ -149,9 +149,7 @@ async function dispatchRerun(
 ): Promise<void> {
   const { stage, codeHost, advance } = input;
   let dispatched = false;
-  const dispatch = async () => {
-    delete checkpoint.retryable;
-    await input.persistDispatch();
+  const dispatch = () => {
     stage.signal?.throwIfAborted();
     dispatched = true;
     return codeHost.rerunFailedJobs({
@@ -162,6 +160,8 @@ async function dispatchRerun(
   try {
     checkpoint.retryable = true;
     await saveRerun(input, checkpoint);
+    delete checkpoint.retryable;
+    await input.persistDispatch();
     await (advance ? advance(dispatch) : dispatch());
   } catch (error) {
     if (!dispatched || error instanceof ActionsRerunRejected) {
