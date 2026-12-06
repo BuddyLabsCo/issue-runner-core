@@ -159,7 +159,7 @@ export interface OpenedSession {
 export interface AgentMessage {
   messageId: MessageId; // Fresh ID for this submission.
   assignmentId: AssignmentId; // Stable across messages for the same Assignment.
-  text: string; // Complete task, continuation, correction, or recovery message.
+  text: string; // Complete prompt, correction, or recovery message.
 }
 ```
 
@@ -171,6 +171,7 @@ export interface PlatformAdapter {
   resumeSession(options: ResumeSessionOptions): Promise<OpenedSession>;
   // Core may submit without a prior input_ready event.
   // Resolve on acknowledged submission.
+  // Throw on uncertain delivery; do not resend.
   // Preserve the LF-normalized text supplied by Core.
   sendMessage(handle: SessionHandle, message: AgentMessage): Promise<void>;
   // Close the owned representation; an already closed target is a success.
@@ -194,15 +195,12 @@ export interface PlatformAdapter {
 
 - Validate handle ownership and working directory support before operations. Target the Session identified by its handle.
 - Core serializes input per Session, while independent Sessions run concurrently.
-- Adapter submits ordinary messages without answering pending Agent questions or granting approvals.
 - Check the bound signal before new automatic operations. Revocation stops further input. Keep the input queue until the submission settles. Explicit cleanup may still target the same owned handle.
 - The two optional methods are independent.
 
 ### Failure contract
 
 Adapter manages resources before returning a Session Handle and throws `Error` on failure with any retained resource details. Core records errors and applies recovery policy, pausing on uncertain launch or submission outcomes.
-
-Do not automatically resend after uncertain message delivery.
 
 ## Optional capabilities
 
@@ -214,10 +212,9 @@ export type AgentEvent =
   | { type: "input_ready" }; // Execution ended; Agent can accept another ordinary prompt.
 ```
 
-- Subscribe before dispatch. Adapter observes the Session throughout the subscription, reconciles interruptions, and pushes current events in order.
+- Subscribe before dispatch. Adapter observes the Session throughout the subscription, reconciles interruptions, and pushes current events in order without duplicate readiness events.
 - On `input_ready`, Core checks the current Assignment's Handoff and applies its recovery policy.
-- Adapter suppresses duplicate and stale readiness events. Do not emit `input_ready` while the Agent awaits external input, including approvals and answers.
-- Adapter handles Agent requests for intervention through the platform and Supervisor AI. Core continues observing Handoff.
+- Do not emit `input_ready` while the Agent awaits external input. Adapter handles intervention through the platform and Supervisor AI. Core continues observing Handoff.
 
 ### Core notifications
 
@@ -229,7 +226,7 @@ export interface ErrorDetail {
 
 export type PauseAction =
   | "continue" // Resume without repeating the affected operation.
-  | "retry" // Repeat an eligible operation when safe.
+  | "retry" // Repeat an eligible operation.
   | "restart" // Restart the affected workflow explicitly.
   | "skip" // Skip only when Core permits it.
   | "cancel"; // Cancel the Run and exit.
@@ -238,7 +235,7 @@ export interface PauseDetails {
   pauseId: PauseId;
   scope: WorkScope; // Affected Run or Issue.
   state: "active" | "queued"; // CLI confirmation state.
-  message: string; // Human-readable intervention prompt.
+  message: string; // Explains the intervention and when to use each allowed action.
   allowedActions: readonly PauseAction[]; // Actions legal at snapshot time.
   openedAt: string; // ISO 8601 UTC.
   operation: string; // Core operation requiring intervention.
@@ -274,7 +271,7 @@ export type CoreNotification =
 ```
 
 - Adapter decides when to wake the Supervisor. The Supervisor queries full progress and final results through MCP.
-- Pause notifications include `allowedActions` and explain when to choose them. For uncertain message delivery, `continue` confirms delivery; `retry` confirms non-delivery.
+- For uncertain message delivery, `continue` confirms delivery; `retry` confirms non-delivery.
 - Initiate asynchronous deliveries in emission order. Report delivery failures separately.
 - CLI displays actionable errors, Pause prompts, and control results. Terminal progress and result output are refined in #477.
 
