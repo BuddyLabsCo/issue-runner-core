@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -99,7 +98,7 @@ for (const [purpose, create] of [
   });
 }
 
-await test("a retained documentation Probe without a saved identity requires an explicit restart", async (t) => {
+await test("a retained documentation Probe reconciles only the current non-superseded identity", async (t) => {
   const fixture = await documentationRun(t);
   fixture.state.onProbe = async (assignment) => {
     await publish(
@@ -115,14 +114,11 @@ await test("a retained documentation Probe without a saved identity requires an 
   assert.notEqual(before.probe!.path, before.superseded[0]);
   await publish(before.superseded[0]!, { sessionid: "superseded-native" });
   fixture.dependencies.signal = new AbortController().signal;
-  fixture.dependencies.operator.pause = async (message) => {
-    assert.match(message, /Enter to restart/u);
-    return "q";
-  };
-  const submissions = fixture.state.submissions.length;
   const result = await fixture.run();
-  assert.equal(result.summary.outcome, "cancelled");
-  assert.ok(fixture.dependencies.messages.includes("unable to recover"));
-  assert.equal(fixture.state.submissions.length, submissions);
-  assert.deepEqual(await fixture.snapshot(), before);
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  const recovered = await fixture.snapshot();
+  assert.equal(recovered.execution_id, before.execution_id);
+  assert.equal(recovered.roles.documentation?.sessionid, "current-native");
+  assert.equal(fixture.state.probeCount, 2);
+  assert.equal(fixture.state.taskCount, 1);
 });

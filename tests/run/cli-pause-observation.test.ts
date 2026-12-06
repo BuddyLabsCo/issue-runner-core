@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AuditLog, type AuditEvent } from "../../src/audit.ts";
+import type { AgentEvent, PlatformAdapter } from "../../src/adapter.ts";
 import type {
   ConfirmationStatus,
   TerminalConfirmations,
@@ -21,6 +22,33 @@ await test(
       [child(51), child(52), child(53)],
       { ...validConfig, operationRetry: 0 },
     );
+    const callbacks = new Map<object, (event: AgentEvent) => void>();
+    const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
+      fixture.dependencies.adapter,
+    );
+    fixture.dependencies.adapter.createPlatformAdapter = async (...args) => {
+      const base = await factory(...args);
+      const adapter: PlatformAdapter = {
+        ...base,
+        subscribeSessionEvents(handle, callback) {
+          callbacks.set(handle, callback);
+          return Promise.resolve(() => {
+            callbacks.delete(handle);
+            return Promise.resolve();
+          });
+        },
+        async sendMessage(handle, message) {
+          assert.ok(callbacks.has(handle), "subscribe before dispatch");
+          await base.sendMessage(handle, message);
+          callbacks.get(handle)!({ type: "input_ready" });
+        },
+        closeSession(handle) {
+          assert.ok(!callbacks.has(handle), "unsubscribe before cleanup");
+          return base.closeSession(handle);
+        },
+      };
+      return adapter;
+    };
     const assignmentStarted = deferred<void>();
     const issuePaused = deferred<void>();
     const runQueued = deferred<void>();

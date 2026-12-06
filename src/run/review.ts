@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
+import { pendingProbe } from "../agent/native-identity.ts";
 import { runIssueStage, type IssueStageContext } from "../agent/stage.ts";
 import {
   nonempty,
@@ -78,6 +79,7 @@ export function validateReviewContext(
       ![
         "reserved",
         "worktree_created",
+        "probing",
         "implementing",
         "implementation_completed",
         ...(progress.noChange?.review
@@ -100,7 +102,8 @@ export function validateReviewContext(
   if (
     !Array.isArray(progress.reviews) ||
     progress.reviews.length === 0 ||
-    !nonempty(progress.roles.review?.sessionid)
+    (!nonempty(progress.roles.review?.sessionid) &&
+      !(progress.reviews.length === 1 && pendingProbe(progress.reviews[0]!)))
   )
     throw invalid();
   let handoff = parsePRExecution(JSON.stringify(progress.result));

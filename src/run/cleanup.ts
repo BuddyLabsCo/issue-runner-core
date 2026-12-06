@@ -49,6 +49,14 @@ export function executionAdapter(input: {
       await platform.closeSession(handle);
       owned.delete(handle);
     },
+    ...(platform.subscribeSessionEvents
+      ? {
+          subscribeSessionEvents(handle, callback) {
+            if (!owned.has(handle)) throw new Error("Unknown owned Session");
+            return platform.subscribeSessionEvents!(handle, callback);
+          },
+        }
+      : {}),
     dispose: () => platform.dispose(),
   };
   return {
