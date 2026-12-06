@@ -43,10 +43,12 @@ await test("an execution checkpoint from another input scope cannot resume or ov
   const submissions = fixture.state.submissions.length;
   for (const patch of [
     { input_hash: "another-input" },
-    { checkpoint_version: 2 },
+    { checkpoint_version: 3 },
     { run_scope: { ...saved.run_scope, targetBranch: "other-branch" } },
     { repository: ["owner/repo"] },
     { project: "another-project" },
+    { ownership_id: "another-owner" },
+    { worktree: path.join(fixture.directory, "different-worktree") },
     { purpose: "documentation" },
     { reservation: null },
   ]) {

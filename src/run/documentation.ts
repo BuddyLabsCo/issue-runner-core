@@ -55,7 +55,7 @@ export async function runDocumentation(
   let maintenance: MaintenanceProgress = {
     checkpoint_version: checkpointVersion,
     run_scope: scope,
-    run_id: context.runId,
+    ownership_id: context.ownershipId,
     input_hash: context.inputHash,
     run_arguments: context.runArguments,
     repository: loaded.config.repository,
@@ -87,8 +87,9 @@ export async function runDocumentation(
         !sameRepositoryName(saved.repository, maintenance.repository) ||
         saved.target_branch !== maintenance.target_branch ||
         saved.batch !== input.batch ||
-        (input.batch !== undefined && saved.run_id !== context.runId) ||
-        !nonempty(saved.run_id) ||
+        (input.batch !== undefined &&
+          saved.ownership_id !== context.ownershipId) ||
+        !nonempty(saved.ownership_id) ||
         ![
           "scheduled",
           "ticket_created",
@@ -119,7 +120,7 @@ export async function runDocumentation(
       )
         maintenance = saved as unknown as MaintenanceProgress;
     }
-    context.runId = maintenance.run_id;
+    context.ownershipId = maintenance.ownership_id;
     if (maintenance.ticket === undefined) {
       const label = loaded.config.maintenanceTicket.label;
       await ensureRepositoryLabel(
@@ -204,7 +205,7 @@ export async function runDocumentation(
       repository: maintenance.repository,
       targetBranch: summary.targetBranch,
       documentation: true,
-      runId: maintenance.run_id,
+      ownershipId: maintenance.ownership_id,
       inputHash: context.inputHash,
       now: context.clock.now().getTime(),
       scope,
@@ -268,7 +269,7 @@ export async function runDocumentation(
         ...input,
         context: {
           ...input.context,
-          runId: input.batch ? input.context.runId : randomUUID(),
+          ownershipId: input.batch ? input.context.ownershipId : randomUUID(),
         },
       });
     }

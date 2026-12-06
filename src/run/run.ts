@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   reportRetained,
   type TicketReport,
@@ -38,9 +39,12 @@ import {
 import { cachedViewer, type ViewerLookup } from "./viewer.ts";
 import { runScope, runScopeId, type RunScope } from "./scope.ts";
 
+export type RunId = string;
+
 export interface RunContext {
   audit: AuditLog;
-  runId: string;
+  readonly runId: RunId;
+  ownershipId: string;
   scope: RunScope;
   inputHash: string;
   runArguments: readonly string[];
@@ -65,10 +69,11 @@ export interface RunContext {
 
 export type RunSetup = Omit<
   RunContext,
-  "scope" | "inputHash" | "resumeManually"
+  "scope" | "inputHash" | "resumeManually" | "ownershipId"
 >;
 
 export interface RunSummary {
+  runId?: RunId;
   outcome: "succeeded" | "no_work" | "incomplete" | "cancelled" | "failed";
   project: string;
   parentTicket: number;
@@ -96,6 +101,7 @@ export async function runProject(
   const retained = new Map<string, ImplementationProgress | undefined>();
   let summary: RunSummary = {
     outcome: "incomplete",
+    runId: context.runId,
     project: options.project,
     parentTicket: options.parentTicket ?? options.issueTicket ?? 0,
     targetBranch: loaded.config.targetBranch ?? "unresolved",
@@ -251,6 +257,7 @@ async function executeProject(
   const scoped: RunContext = {
     ...context,
     scope,
+    ownershipId: randomUUID(),
     inputHash: runScopeId(scope),
     resumeManually: (options, command) =>
       git.withAgentEnvironment(loaded.directory, async (env) => {
@@ -296,14 +303,14 @@ async function executeProject(
       autoMerge: options.autoMerge,
     });
   let maintenancePending = false;
-  const document = async (batch?: string, runId = context.runId) => {
+  const document = async (batch?: string, ownershipId = scoped.ownershipId) => {
     base = undefined;
     maintenancePending = Boolean(batch);
     const result = await runDocumentation({
       loaded,
       tracker,
       codeHost,
-      context: { ...scoped, runId },
+      context: { ...scoped, ownershipId },
       summary,
       read,
       fetchBase,

@@ -81,7 +81,7 @@ export function recoverIssue(
         context.retained?.set(archive, context.retained.get(file));
         attempt = {
           ...attempt,
-          context: { ...context, runId: randomUUID() },
+          context: { ...context, ownershipId: randomUUID() },
         };
         restarting = true;
         action = start;
@@ -146,7 +146,7 @@ export async function restoreExecution(input: {
   repository: string;
   targetBranch: string;
   documentation: boolean;
-  runId: string;
+  ownershipId: string;
   inputHash: string;
   now: number;
   scope: RunScope;
@@ -161,7 +161,7 @@ export async function restoreExecution(input: {
     repository,
     targetBranch,
     documentation,
-    runId,
+    ownershipId,
   } = input;
   const purpose = documentation ? "documentation" : "implement";
   try {
@@ -184,10 +184,18 @@ export async function restoreExecution(input: {
               nonempty(reservation[key]),
             )) ||
         !nonempty(saved.execution_id) ||
-        !nonempty(saved.run_id) ||
+        !nonempty(saved.ownership_id) ||
         !nonempty(saved.worktree) ||
         !path.isAbsolute(saved.worktree) ||
-        !nonempty(saved.branch) ||
+        saved.worktree !==
+          path.join(
+            loaded.directory,
+            "worktrees",
+            saved.execution_id,
+            `ticket-${number}`,
+          ) ||
+        saved.branch !==
+          `issue-runner/${saved.ownership_id}/ticket-${number}` ||
         !nonempty(saved.base) ||
         (![
           "implementing",
@@ -258,15 +266,7 @@ export async function restoreExecution(input: {
           path.isAbsolute(value) &&
           path.dirname(value) === path.join(loaded.directory, "handoffs");
         if (
-          saved.run_id !== runId ||
-          saved.worktree !==
-            path.join(
-              loaded.directory,
-              "worktrees",
-              restored.execution_id,
-              `ticket-${number}`,
-            ) ||
-          saved.branch !== `issue-runner/${restored.run_id}/ticket-${number}` ||
+          saved.ownership_id !== ownershipId ||
           saved.reviews !== undefined ||
           saved.noChange !== undefined ||
           !restored.superseded.every(owned) ||

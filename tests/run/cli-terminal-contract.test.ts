@@ -302,7 +302,7 @@ for (const identity of [
   "  ",
   "latest",
   "last",
-  "run_id",
+  "ownership_id",
   "execution_id",
   null,
   42,
@@ -324,7 +324,7 @@ for (const identity of [
               },
               async waitUntilReady() {
                 return (
-                  identity === "run_id" || identity === "execution_id"
+                  identity === "ownership_id" || identity === "execution_id"
                     ? (await fixture.snapshot())[identity]
                     : identity
                 ) as string;

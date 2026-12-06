@@ -153,7 +153,7 @@ await test("a command version upgrade resumes only the saved role with unchanged
   const recovered = await fixture.snapshot();
   for (const key of [
     "input_hash",
-    "run_id",
+    "ownership_id",
     "execution_id",
     "invocation",
     "worktree",

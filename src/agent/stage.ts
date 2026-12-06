@@ -30,6 +30,7 @@ import {
 } from "../prompts/session.ts";
 
 export interface IssueStageContext {
+  runId: string;
   loaded: LoadedProject;
   progress: ImplementationProgress;
   ticket: Ticket;
@@ -147,9 +148,13 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       const saveIdentity = (ref: unknown, expected?: string) => {
         if (
           !nonempty(ref) ||
-          [progress.execution_id, progress.run_id, "latest", "last"].includes(
-            ref,
-          ) ||
+          [
+            input.runId,
+            progress.execution_id,
+            progress.ownership_id,
+            "latest",
+            "last",
+          ].includes(ref) ||
           (expected !== undefined && ref !== expected)
         )
           throw new Error(

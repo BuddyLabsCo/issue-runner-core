@@ -72,8 +72,13 @@ function validateRepairBudget(
       !nonempty(attempt.attempt_id) ||
       ids.has(attempt.attempt_id) ||
       attempt.worktree !==
-        path.join(loaded.directory, "worktrees", progress.run_id, suffix) ||
-      attempt.branch !== `sandcastle/run-${progress.run_id}/${suffix}` ||
+        path.join(
+          loaded.directory,
+          "worktrees",
+          progress.ownership_id,
+          suffix,
+        ) ||
+      attempt.branch !== `sandcastle/run-${progress.ownership_id}/${suffix}` ||
       !bases.has(attempt.base) ||
       (kind === "conflict" &&
         (!nonempty(attempt.targetBase) || !nonempty(attempt.conflict))) ||
@@ -218,10 +223,10 @@ export async function repairPullRequest(
       worktree: path.join(
         input.loaded.directory,
         "worktrees",
-        progress.run_id,
+        progress.ownership_id,
         `ticket-${progress.ticket}-${kind}-repair-${id}`,
       ),
-      branch: `sandcastle/run-${progress.run_id}/ticket-${progress.ticket}-${kind}-repair-${id}`,
+      branch: `sandcastle/run-${progress.ownership_id}/ticket-${progress.ticket}-${kind}-repair-${id}`,
       base:
         pushedRepairs(publication).at(-1)?.result?.commits.at(-1)?.sha ??
         publication.headSha,

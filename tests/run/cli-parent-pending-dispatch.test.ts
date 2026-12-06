@@ -62,7 +62,7 @@ await test("a cancelled initial assignment is submitted in its original conversa
   const after = await implementationProgress(fixture.directory, 51);
   assert.equal(after.phase, "implementation_completed");
   assert.equal(after.execution_id, before.execution_id);
-  assert.equal(after.run_id, before.run_id);
+  assert.equal(after.ownership_id, before.ownership_id);
   assert.deepEqual(after.invocation, before.invocation);
   assert.deepEqual(after.roles, before.roles);
   assert.equal(after.pr_body, committed(51).pr_body);
@@ -115,7 +115,7 @@ await test("a cancelled correction retains its prompt, path and native context f
   const after = await implementationProgress(fixture.directory, 51);
   assert.equal(after.phase, "implementation_completed");
   assert.equal(after.execution_id, before.execution_id);
-  assert.equal(after.run_id, before.run_id);
+  assert.equal(after.ownership_id, before.ownership_id);
   assert.deepEqual(after.invocation, before.invocation);
   assert.deepEqual(after.roles, before.roles);
   assert.equal(after.pr_body, committed(51).pr_body);

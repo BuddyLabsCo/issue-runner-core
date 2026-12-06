@@ -74,9 +74,13 @@ export async function reopenPrimaryTab(
       !profile ||
       typeof saved.sessionid !== "string" ||
       !saved.sessionid.trim() ||
-      [progress.execution_id, progress.run_id, "latest", "last"].includes(
-        saved.sessionid,
-      )
+      [
+        context.runId,
+        progress.execution_id,
+        progress.ownership_id,
+        "latest",
+        "last",
+      ].includes(saved.sessionid)
     )
       throw new Error("Missing native conversation identity");
     const expected = nativeSession(profile, saved.sessionid);

@@ -71,7 +71,7 @@ await test("verified documentation no_change closes without a PR even with no-au
   const next = await fixture.snapshot();
   assert.notEqual(next.ticket, previous.ticket);
   assert.notEqual(next.execution_id, previous.execution_id);
-  assert.notEqual(next.run_id, previous.run_id);
+  assert.notEqual(next.ownership_id, previous.ownership_id);
 });
 
 await test("a documentation Probe written while stopped requires a saved identity before resume", async (t) => {

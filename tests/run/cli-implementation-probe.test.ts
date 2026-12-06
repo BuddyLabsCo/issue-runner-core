@@ -12,7 +12,7 @@ await test("Probe output contains only discovered identity", async (t) => {
     const prompt = fixture.state.submissions.at(-1)!.text;
     assert.doesNotMatch(
       prompt,
-      /probe_id|run_id|execution_id|Repository:|Project:|Accepted scope|owner\/repo/u,
+      /probe_id|run_id|ownership_id|execution_id|Repository:|Project:|Accepted scope|owner\/repo/u,
     );
     await nativeProbe(assignment);
   };

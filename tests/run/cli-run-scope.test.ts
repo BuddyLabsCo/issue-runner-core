@@ -359,8 +359,8 @@ for (const [field, value] of [
     await access(saved.invocation!.path);
     assert.deepEqual(fixture.state.cleanup, []);
     assert.equal(
-      await fixture.snapshot().then((item) => item.run_id),
-      saved.run_id,
+      await fixture.snapshot().then((item) => item.ownership_id),
+      saved.ownership_id,
     );
   });
 }
