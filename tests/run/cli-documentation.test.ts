@@ -74,7 +74,7 @@ await test("verified documentation no_change closes without a PR even with no-au
   assert.notEqual(next.ownership_id, previous.ownership_id);
 });
 
-await test("a documentation Probe written while stopped requires a saved identity before resume", async (t) => {
+await test("a documentation Probe written while stopped reconciles the original identity before resume", async (t) => {
   const fixture = await documentationRun(t);
   const probe = fixture.state.onProbe;
   fixture.state.onProbe = async (assignment) => {
@@ -83,17 +83,15 @@ await test("a documentation Probe written while stopped requires a saved identit
   };
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const before = await fixture.snapshot();
+  assert.equal(before.roles.documentation, undefined);
   fixture.dependencies.signal = new AbortController().signal;
-  fixture.dependencies.operator.pause = (message) => {
-    assert.match(message, /Enter to restart/u);
-    return Promise.resolve("q");
-  };
   const result = await fixture.run();
-  assert.equal(result.summary.outcome, "cancelled", JSON.stringify(result));
-  assert.ok(fixture.dependencies.messages.includes("unable to recover"));
-  assert.equal((await fixture.snapshot()).execution_id, before.execution_id);
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  const recovered = await fixture.snapshot();
+  assert.equal(recovered.execution_id, before.execution_id);
+  assert.ok(recovered.roles.documentation?.sessionid);
   assert.equal(fixture.state.probeCount, 1);
-  assert.equal(fixture.state.taskCount, 0);
+  assert.equal(fixture.state.taskCount, 1);
   assert.equal(fixture.maintenance.creates, 1);
 });
 

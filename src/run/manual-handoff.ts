@@ -128,6 +128,11 @@ export async function reopenPrimaryTab(
       saved.sessionid,
     );
     if (identity === undefined) {
+      await conversation.observe((error) =>
+        context.operator.write(
+          `Manual Session subscription retained: ${String(error)}`,
+        ),
+      );
       const directory = path.join(loaded.directory, "handoffs");
       await mkdir(directory, { recursive: true });
       identity = await boundedOperation(
@@ -145,7 +150,8 @@ export async function reopenPrimaryTab(
               return file;
             },
             submit: (action) => action(),
-            sleep: () => context.clock.sleep(250, conversation.signal),
+            waitForHandoffPoll: () =>
+              conversation.waitForHandoffPoll(context.clock),
             rejected: (file, reason) =>
               context.operator.write(
                 `Invalid manual Probe: ${reason}; retained handoff=${file}`,
@@ -155,6 +161,8 @@ export async function reopenPrimaryTab(
       );
     }
     verifyNativeIdentity(identity, saved.sessionid, progress, context.runId);
+    conversation.check();
+    await conversation.unsubscribeEvents();
     await audit("succeeded", null);
   } catch (error) {
     conversation.revoke();

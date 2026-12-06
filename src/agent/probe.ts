@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { object, readHandoff } from "./handoff.ts";
+import { object } from "./handoff.ts";
 import { renderPrompt } from "../prompts/load.ts";
 import {
   probeInstructions,
@@ -19,7 +19,7 @@ export async function probeSession(input: {
   issue: number;
   nextPath: () => Promise<string>;
   submit: (action: () => Promise<void>) => Promise<void>;
-  sleep: () => Promise<void>;
+  waitForHandoffPoll: () => Promise<void>;
   rejected: (path: string, reason: string) => void;
 }): Promise<unknown> {
   const id = randomUUID();
@@ -35,20 +35,24 @@ export async function probeSession(input: {
       temporary: JSON.stringify(`${path}.tmp`),
       path: JSON.stringify(path),
     });
-    await input.submit(() => input.conversation.submit(text, id));
+    await input.submit(() => input.conversation.submit(text, id, path));
     for (;;) {
       input.conversation.check();
-      const observed = await readHandoff(path);
+      const observed = await input.conversation.readAssignmentHandoff(path);
+      input.conversation.check();
       if (observed !== undefined) {
         try {
-          return probeReference(observed.text);
+          const reference = probeReference(observed.text);
+          input.conversation.settleAssignment();
+          return reference;
         } catch (error) {
           reason = error instanceof Error ? error.message : String(error);
+          input.conversation.settleAssignment();
           input.rejected(path, reason);
           break;
         }
       }
-      await input.sleep();
+      await input.waitForHandoffPoll();
     }
   }
 }
