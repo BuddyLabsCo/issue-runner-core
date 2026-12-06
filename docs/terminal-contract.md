@@ -247,13 +247,13 @@ export interface PauseDetails {
 
 ```typescript
 export type CoreNotification =
-  // Emit once when a Pause opens, whether active or queued.
+  // New Pause (active or queued), not promotion.
   | {
       type: "pause";
       runId: RunId;
       pause: PauseDetails;
     }
-  // Each successfully completed delivery Batch or Documentation Maintenance.
+  // Successful delivery Batch or Documentation Maintenance, separately.
   | {
       type: "process";
       runId: RunId;
@@ -261,12 +261,14 @@ export type CoreNotification =
       message: string; // E.g. "Batch 1 completed" or "Documentation Maintenance completed".
       completedIssues: readonly number[]; // Completed Issue numbers in this Batch.
     }
+  // Orderly Run conclusion, including --no-auto-merge; not failure or cancellation.
   | {
       type: "process";
       runId: RunId;
       event: "run_completed";
       message: string; // "Run completed".
     }
+  // Failed Run or best-effort abnormal exit.
   | {
       type: "error";
       runId: RunId;
@@ -276,12 +278,9 @@ export type CoreNotification =
 ```
 
 - Adapter decides when to wake the Supervisor. The Supervisor queries full progress and final results through MCP.
-- Core publishes each Pause before notification. Promotion from queued to active does not emit another notification. Consumers query current state before responding.
-- Delivery Batch and Documentation Maintenance milestones notify separately, after Core updates the queryable progress. A completed delivery Batch remains completed if subsequent maintenance fails.
-- Emit `run_completed` on an orderly, non-failed, non-cancelled Run conclusion, including PR Ready with `--no-auto-merge`. Emit `error` for a failed Run instead. Cancellation emits no final notification. Publish the final RunStatus before notifying.
-- Core does not emit separate Issue-level error notifications. On catchable abnormal exits, Core attempts an `error` notification when the Adapter is available. Final MCP state may be unavailable in this case.
-- Core initiates deliveries in emission order without awaiting them during workflow execution. Adapter callbacks must return promptly; deliveries may overlap. Core logs delivery failures without retrying or altering the Run outcome. On exit, Core waits at most 2 seconds for pending notification deliveries before disposal.
-- Core owns CLI output, including diagnostics, Pause prompts and final results. Adapter owns notification delivery and presentation.
+- Core publishes state before notifying; abnormal exits may leave no live Run.
+- Core starts callbacks in order without waiting. Return promptly. Core does not retry failures and waits at most 2 seconds for deliveries on exit.
+- CLI displays actionable errors, Pause prompts, and control results.
 
 ## Configuration
 
@@ -526,7 +525,7 @@ sequenceDiagram
     alt Supervisor responds
         Supervisor->>MCP: respondToPause(runId, pauseId, action)
         MCP->>Core: respondToPause(pauseId, action)
-    else Human responds to active Pause
+    else Human responds
         CLI->>Core: respondToPause(pauseId, action)
     end
     Core->>Core: Validate and consume specified unresolved Pause
@@ -557,7 +556,6 @@ sequenceDiagram
         Note over Core: MCP remains available
         Core->>Core: Await key press or endRun
     end
-    Core->>Core: Bound pending notification wait
     Core->>Adapter: dispose()
     Core->>Core: Unregister Run and exit
 ```
