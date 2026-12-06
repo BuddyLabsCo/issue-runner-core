@@ -15,7 +15,7 @@ import type {
   GitWorkspace,
   Ticket,
 } from "./contracts.ts";
-import type { PlatformAdapter } from "../adapter.ts";
+import type { PlatformAdapter, RunIdentity, LiveRun } from "../adapter.ts";
 import { ownSessions } from "../agent/conversation.ts";
 import type { AuditLog } from "../audit.ts";
 import type { ImplementationProgress } from "../recovery.ts";
@@ -64,7 +64,7 @@ export interface RunContext {
 export type RunSetup = Omit<
   RunContext,
   "scope" | "inputHash" | "manualAdapter" | "ownershipId"
-> & { controller: AbortController };
+> & { controller: AbortController; onTargetBranch?(branch: string): void };
 
 export interface RunSummary {
   runId?: RunId;
@@ -83,6 +83,50 @@ export interface RunOptions {
   parentTicket?: number;
   issueTicket?: number;
   autoMerge: boolean;
+}
+
+export function liveRunIdentity(
+  options: RunOptions,
+  repository: string,
+  runId: RunId,
+  startedAt: string,
+): RunIdentity {
+  return {
+    runId,
+    project: options.project,
+    repository,
+    selection:
+      options.selector === "parent"
+        ? { kind: "parent", issueNumber: options.parentTicket! }
+        : options.selector === "issue"
+          ? {
+              kind: "issue",
+              ...(options.issueTicket === undefined
+                ? {}
+                : { issueNumber: options.issueTicket }),
+            }
+          : { kind: "document" },
+    autoMerge: options.autoMerge,
+    startedAt,
+  };
+}
+
+export function readLiveRun(
+  run: RunIdentity,
+  control: TerminalConfirmations,
+  signal: AbortSignal,
+  finished: boolean,
+): LiveRun {
+  return {
+    run: { ...run },
+    state: signal.aborted
+      ? "cancelling"
+      : finished
+        ? "completed"
+        : control.pauses.some(({ scope }) => scope.kind === "run")
+          ? "paused"
+          : "running",
+  };
 }
 
 export async function runProject(
@@ -270,6 +314,7 @@ async function executeProject(
     ));
   if (!targetBranch.trim()) throw new Error("Target Branch must not be empty");
   summary.targetBranch = targetBranch;
+  context.onTargetBranch?.(targetBranch);
   const scope = runScope(options, loaded, targetBranch);
   const scoped: RunContext = {
     ...context,

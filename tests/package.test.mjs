@@ -145,6 +145,7 @@ await test("built artifacts work in isolated consumer and npm global installatio
     "./adapter",
     "./terminal",
     "./cli",
+    "./mcp",
   ]);
   assert.ok(!("bin" in manifest));
   assert.ok("engines" in manifest);
@@ -171,6 +172,8 @@ await test("built artifacts work in isolated consumer and npm global installatio
          { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
        const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
        const cli = await import("issue-runner-core/cli");
+       const mcp = await import("issue-runner-core/mcp");
+       assert.deepEqual(Object.keys(mcp), ["runMcp"]);
        assert.deepEqual(Object.keys(cli), ["runCli"]);
        assert.deepEqual([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")], before);
        assert.equal(process.exitCode, undefined);
