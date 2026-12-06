@@ -14,7 +14,10 @@ import {
   parsePRExecution,
   readHandoff,
 } from "../agent/handoff.ts";
-import { validateNativeSessions } from "../agent/native-identity.ts";
+import {
+  pendingProbe,
+  validateNativeSessions,
+} from "../agent/native-identity.ts";
 import { validateReviewContext } from "./review.ts";
 import { validateNoChangeContext } from "./no-change-validation.ts";
 import { validateRepairContext } from "./repair.ts";
@@ -202,7 +205,7 @@ export async function restoreExecution(input: {
           "documenting",
           "worktree_created",
           "reserved",
-          ...(documentation ? ["probing"] : []),
+          "probing",
         ].includes(String(saved.phase)) &&
           saved.result === undefined) ||
         ![
@@ -212,7 +215,7 @@ export async function restoreExecution(input: {
           "documentation_completed",
           "worktree_created",
           "reserved",
-          ...(documentation ? ["probing"] : []),
+          "probing",
           "reviewing",
           "review_completed",
           "fixing_review",
@@ -230,11 +233,37 @@ export async function restoreExecution(input: {
       const roles = object(saved.roles);
       const implement = object(roles[purpose] ?? {});
       const reserved = saved.phase === "reserved";
+      const owned = (value: unknown): value is string =>
+        nonempty(value) &&
+        path.isAbsolute(value) &&
+        path.dirname(value) === path.join(loaded.directory, "handoffs");
+      const restored = saved as unknown as ImplementationProgress;
+      const probing = saved.phase === "probing";
+      if (
+        probing &&
+        (saved.invocation !== undefined ||
+          saved.result !== undefined ||
+          saved.assignmentId !== undefined ||
+          saved.pendingPrompt !== undefined ||
+          saved.publication !== undefined ||
+          saved.noChange !== undefined ||
+          saved.noChangeClosure !== undefined ||
+          saved.reviews !== undefined ||
+          Object.keys(roles).some((role) => role !== purpose) ||
+          saved.pr_title !== undefined ||
+          saved.pr_body !== undefined ||
+          saved.cleanup !== undefined ||
+          !restored.probe ||
+          (!pendingProbe(restored) && !nonempty(implement.sessionid)))
+      )
+        throw new Error(
+          "unable to recover: invalid pre-Assignment Probe checkpoint",
+        );
       const early =
         reserved ||
-        (documentation &&
-          ["worktree_created", "probing"].includes(String(saved.phase))) ||
-        (saved.phase === "worktree_created" && nonempty(implement.sessionid));
+        probing ||
+        (saved.phase === "worktree_created" &&
+          (documentation || nonempty(implement.sessionid)));
       const invocation = object(saved.invocation ?? {});
       if (
         ((!early || saved.result !== undefined) &&
@@ -244,7 +273,14 @@ export async function restoreExecution(input: {
             path.dirname(invocation.path) !==
               path.join(loaded.directory, "handoffs"))) ||
         (saved.pendingPrompt !== undefined && !nonempty(saved.pendingPrompt)) ||
-        !Array.isArray(saved.superseded)
+        !Array.isArray(saved.superseded) ||
+        !saved.superseded.every(owned) ||
+        (restored.probe !== undefined &&
+          (!owned(restored.probe.path) ||
+            !path
+              .basename(restored.probe.path)
+              .startsWith(`${number}-${purpose}-probe-`) ||
+            restored.superseded.includes(restored.probe.path)))
       )
         throw new Error(
           "unable to recover: missing native implementation context",
@@ -274,8 +310,6 @@ export async function restoreExecution(input: {
         throw new Error(
           "unable to recover: reserved checkpoint contains Agent or delivery progress",
         );
-      const restored = saved as unknown as ImplementationProgress;
-      await validateNativeSessions(restored, loaded);
       if (restored.result !== undefined) {
         restored.result = parsePRExecution(JSON.stringify(restored.result));
         if (
@@ -288,10 +322,6 @@ export async function restoreExecution(input: {
       }
 
       if (documentation) {
-        const owned = (value: unknown): value is string =>
-          nonempty(value) &&
-          path.isAbsolute(value) &&
-          path.dirname(value) === path.join(loaded.directory, "handoffs");
         if (
           saved.ownership_id !== ownershipId ||
           saved.reviews !== undefined ||
@@ -327,6 +357,7 @@ export async function restoreExecution(input: {
         validateReviewContext(restored, loaded);
       }
       validateRepairContext(restored, loaded);
+      await validateNativeSessions(restored, loaded);
       validateRetryProgress(restored);
       applyCurrentTimeouts(restored, loaded, input.now);
       return restored;

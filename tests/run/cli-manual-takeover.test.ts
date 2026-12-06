@@ -8,6 +8,7 @@ import { publicationRun } from "../support/publication-run.ts";
 import { executeCli } from "../../src/cli.ts";
 import {
   committed,
+  deferred,
   implementationCommand,
   implementationRun,
   publish,
@@ -255,4 +256,75 @@ await test("cancelled publication can finish an asynchronous manual Probe in its
     await readFile(result.logPath!, "utf8"),
     /"phase":"manual_takeover".*"result":"succeeded"/,
   );
+});
+
+await test("manual takeover retains an owned Session when subscription transfer is late", async (t) => {
+  const fixture = await implementationRun(t);
+  const primary = {};
+  const manual = {};
+  const entered = deferred<void>();
+  const transfer = deferred<() => Promise<void>>();
+  const released = deferred<void>();
+  const closed: object[] = [];
+  const reference = "verified-native";
+  fixture.dependencies.operator.pause = async () => "";
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const running = executeCli(implementationCommand, {
+    ...fixture.dependencies,
+    adapter: {
+      contractVersion: 1,
+      async createPlatformAdapter() {
+        return {
+          async startSession() {
+            return { handle: primary, nativeSessionReference: reference };
+          },
+          async resumeSession() {
+            return { handle: manual };
+          },
+          async subscribeSessionEvents(target, onEvent) {
+            if (target === primary)
+              return async () => {
+                /* Primary subscription released. */
+              };
+            assert.equal(target, manual);
+            entered.resolve();
+            return transfer.promise.then((unsubscribe) => async () => {
+              onEvent({ type: "session_closed" });
+              await unsubscribe();
+            });
+          },
+          async sendMessage(target) {
+            assert.equal(target, primary);
+            fixture.state.evidence.commits = committed().commits;
+            await publish(
+              (await fixture.snapshot()).invocation!.path,
+              committed(),
+            );
+          },
+          async closeSession(target) {
+            closed.push(target);
+          },
+          async dispose() {
+            /* Preserve the retained manual Session. */
+          },
+        };
+      },
+    },
+  });
+  await entered.promise;
+  t.mock.timers.tick(60_000);
+  const result = await running;
+  assert.equal(result.summary.outcome, "incomplete");
+  assert.deepEqual(closed, [primary]);
+  assert.match(
+    fixture.dependencies.messages.join("\n"),
+    /Rejected manual Session retained:.*subscription establishment is unresolved/,
+  );
+  transfer.resolve(async () => {
+    assert.deepEqual(closed, [primary]);
+    released.resolve();
+  });
+  await released.promise;
+  assert.deepEqual(closed, [primary]);
+  await access((await fixture.snapshot()).worktree);
 });

@@ -3,6 +3,7 @@ import type {
   ImplementationProgress,
   NativeSession,
   RepairProgress,
+  StageProgress,
 } from "../recovery.ts";
 import { nonempty, object, readHandoff } from "./handoff.ts";
 
@@ -117,24 +118,38 @@ function futureReview(
   return max === undefined || last.round < max;
 }
 
-async function hasStageEvidence(
-  stage: { probe?: { path: string }; invocation?: unknown } | undefined,
+export function pendingProbe(stage: Partial<StageProgress<unknown>>): boolean {
+  return (
+    stage.launchPending === true &&
+    stage.probe !== undefined &&
+    stage.sessionid === undefined &&
+    stage.resume === undefined &&
+    stage.invocation === undefined &&
+    stage.result === undefined &&
+    stage.assignmentId === undefined &&
+    stage.pendingPrompt === undefined
+  );
+}
+
+async function requiresSavedIdentity(
+  stage: Partial<StageProgress<unknown>> | undefined,
 ): Promise<boolean> {
   if (stage === undefined) return false;
-  if (stage.invocation !== undefined) return true;
+  if (stage.invocation !== undefined || stage.result !== undefined) return true;
+  if (pendingProbe(stage)) return false;
   if (stage.probe === undefined) return false;
   return (await readHandoff(stage.probe.path)) !== undefined;
 }
 
-async function hasNativeEvidence(
+async function requiresSavedRoleIdentity(
   progress: ImplementationProgress,
   role: NativeRole,
 ): Promise<boolean> {
-  if (role === "documentation") return hasStageEvidence(progress);
+  if (role === "documentation") return requiresSavedIdentity(progress);
   if (role === "review") {
-    if (await hasStageEvidence(progress.noChange?.review)) return true;
+    if (await requiresSavedIdentity(progress.noChange?.review)) return true;
     for (const round of progress.reviews ?? [])
-      if (await hasStageEvidence(round)) return true;
+      if (await requiresSavedIdentity(round)) return true;
     return false;
   }
   for (const stage of [
@@ -142,7 +157,7 @@ async function hasNativeEvidence(
     progress.noChange?.fix,
     ...(progress.reviews ?? []).map((round) => round.fix),
   ])
-    if (await hasStageEvidence(stage)) return true;
+    if (await requiresSavedIdentity(stage)) return true;
   return false;
 }
 
@@ -176,7 +191,7 @@ export async function validateNativeSessions(
         `unable to recover: native ${role} conversation identity changed; restart to use the current Agent configuration`,
       );
     if (saved !== undefined) assertNativeSession(object(saved), profile, role);
-    else if (await hasNativeEvidence(progress, role))
+    else if (await requiresSavedRoleIdentity(progress, role))
       throw new Error(
         `unable to recover: native ${role} conversation identity is missing; restart to use the current Agent configuration`,
       );
@@ -193,7 +208,7 @@ export async function validateNativeSessions(
       const saved = object(attempt) as Partial<RepairProgress>;
       if (saved.result !== undefined) continue;
       if (saved.sessionid === undefined) {
-        if (await hasStageEvidence(saved))
+        if (await requiresSavedIdentity(saved))
           throw new Error(
             `unable to recover: native ${kind} conversation identity is missing; restart to use the current Agent configuration`,
           );

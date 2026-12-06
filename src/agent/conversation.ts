@@ -9,6 +9,7 @@ import type {
   SessionOptions,
   SessionHandle,
 } from "../adapter.ts";
+import { readHandoff } from "./handoff.ts";
 import type { Clock } from "../run/contracts.ts";
 import { boundedOperation, cancellableOperation } from "../run/operations.ts";
 
@@ -21,6 +22,7 @@ export function ownSessions(adapter: PlatformAdapter) {
       revoked: boolean;
       signal: AbortSignal;
       release?: () => Promise<void>;
+      subscribing?: boolean;
     }
   >();
   const open = (
@@ -65,12 +67,18 @@ export function ownSessions(adapter: PlatformAdapter) {
             if (!state || state.revoked)
               throw new Error("Unknown or revoked owned Session");
             state.signal.throwIfAborted();
-            const unsubscribe = await adapter.subscribeSessionEvents!(
-              handle,
-              (event) => {
-                if (!state.revoked && !state.signal.aborted) onEvent(event);
-              },
-            );
+            state.subscribing = true;
+            let unsubscribe;
+            try {
+              unsubscribe = await adapter.subscribeSessionEvents!(
+                handle,
+                (event) => {
+                  if (!state.revoked && !state.signal.aborted) onEvent(event);
+                },
+              );
+            } finally {
+              delete state.subscribing;
+            }
             let releasing: Promise<void> | undefined;
             return (state.release = () => {
               state.revoked = true;
@@ -88,6 +96,10 @@ export function ownSessions(adapter: PlatformAdapter) {
       const state = live.get(handle);
       if (!state) throw new Error("Unknown owned Session");
       state.revoked = true;
+      if (state.subscribing)
+        throw new Error(
+          "Session subscription establishment is unresolved; retained owned Session",
+        );
       // A timed-out caller must not release ownership before closure is acknowledged.
       await boundedOperation(
         () =>
@@ -114,7 +126,8 @@ export class NativeConversation {
   readonly signal: AbortSignal;
   private opened?: OpenedSession;
   private queue = Promise.resolve();
-  private assignmentActive = false;
+  private activeHandoff?: string;
+  private observation?: Promise<Awaited<ReturnType<typeof readHandoff>>>;
   private readiness = new AbortController();
   private unsubscribe?: () => Promise<void>;
 
@@ -169,11 +182,16 @@ export class NativeConversation {
                 this.controller.abort(
                   new Error("Agent Session unexpectedly closed"),
                 );
-              else if (event.type === "input_ready" && this.assignmentActive)
+              else if (event.type === "input_ready" && this.activeHandoff) {
+                // Read independently of the submission acknowledgement.
+                this.observation = readHandoff(this.activeHandoff);
+                void this.observation.catch(() => undefined);
                 this.readiness.abort();
+              }
             },
           );
-          if (this.signal.aborted) await this.releaseRetained(reportCleanup);
+          if (this.signal.aborted)
+            await this.revokeAndUnsubscribe(reportCleanup);
         },
         "Session event subscription is unresolved",
         this.signal,
@@ -187,7 +205,7 @@ export class NativeConversation {
     }
   }
 
-  async wait(clock: Clock) {
+  async waitForHandoffPoll(clock: Clock) {
     this.check();
     if (!this.adapter.subscribeSessionEvents) {
       await clock.sleep(250, this.signal);
@@ -206,7 +224,7 @@ export class NativeConversation {
     }
   }
 
-  async release() {
+  async unsubscribeEvents() {
     const unsubscribe = this.unsubscribe;
     if (!unsubscribe) return;
     await boundedOperation(
@@ -216,23 +234,39 @@ export class NativeConversation {
     if (this.unsubscribe === unsubscribe) delete this.unsubscribe;
   }
 
-  async releaseRetained(reportCleanup: (error: unknown) => void) {
+  async revokeAndUnsubscribe(reportCleanup: (error: unknown) => void) {
     this.revoke();
     try {
-      await this.release();
+      await this.unsubscribeEvents();
     } catch {
       try {
-        await this.release();
+        await this.unsubscribeEvents();
       } catch (error) {
         reportCleanup(error);
       }
     }
   }
 
-  submit(text: string, assignmentId: string): Promise<void> {
+  async readAssignmentHandoff(file: string) {
+    const observation =
+      this.activeHandoff === file ? this.observation : undefined;
+    if (observation) {
+      delete this.observation;
+      const observed = await observation;
+      if (observed !== undefined) return observed;
+    }
+    return readHandoff(file);
+  }
+
+  submit(
+    text: string,
+    assignmentId: string,
+    handoffPath: string,
+  ): Promise<void> {
     const next = this.queue.then(async () => {
       this.check();
-      this.assignmentActive = true;
+      this.activeHandoff = handoffPath;
+      delete this.observation;
       this.readiness = new AbortController();
       await this.adapter.sendMessage(this.opened!.handle, {
         messageId: randomUUID(),
@@ -253,7 +287,8 @@ export class NativeConversation {
   }
 
   settleAssignment() {
-    this.assignmentActive = false;
+    delete this.activeHandoff;
+    delete this.observation;
     this.readiness = new AbortController();
   }
 
@@ -263,7 +298,7 @@ export class NativeConversation {
 
   async close() {
     this.revoke();
-    await this.release();
+    await this.unsubscribeEvents();
     if (this.opened) await this.adapter.closeSession(this.opened.handle);
   }
 }

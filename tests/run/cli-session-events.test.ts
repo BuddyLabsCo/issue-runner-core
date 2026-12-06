@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
-import { access, writeFile } from "node:fs/promises";
+import fs, { access, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import type {
@@ -10,13 +11,14 @@ import type {
 } from "../../src/adapter.ts";
 import { child, parentDeliveryRun } from "../support/parent-run.ts";
 import { validConfig } from "../support/cli-project.ts";
+import { reviewRun } from "../support/review-run.ts";
 import {
   deferred,
   implementationProgress,
   implementationRun,
 } from "../support/implementation-run.ts";
 
-for (const failure of ["subscribe", "closed"] as const) {
+for (const failure of ["subscribe", "closed", "probe"] as const) {
   await test(
     `Session ${failure} failure retains evidence and lets a sibling deliver`,
     { timeout: 10_000 },
@@ -67,7 +69,7 @@ for (const failure of ["subscribe", "closed"] as const) {
             );
             if (
               failing &&
-              failure === "closed" &&
+              failure !== "subscribe" &&
               !failedHandles.has(handle) &&
               message.text.startsWith("Implementation assignment")
             )
@@ -75,9 +77,13 @@ for (const failure of ["subscribe", "closed"] as const) {
             await base.sendMessage(handle, message);
             if (
               failing &&
-              failure === "closed" &&
+              failure !== "subscribe" &&
               failedHandles.has(handle) &&
-              message.text.startsWith("Implementation assignment")
+              message.text.startsWith(
+                failure === "probe"
+                  ? "Session Probe"
+                  : "Implementation assignment",
+              )
             ) {
               callbacks.get(handle)!({ type: "session_closed" });
               failedSubmissionEntered.resolve();
@@ -111,16 +117,24 @@ for (const failure of ["subscribe", "closed"] as const) {
       assert.equal(started.length, 2);
       assert.equal(disposed, 1);
       const saved = await implementationProgress(fixture.directory, 51);
-      assert.equal(saved.roles.implement?.sessionid, "native-51");
+      assert.equal(
+        saved.roles.implement?.sessionid,
+        failure === "probe" ? undefined : "native-51",
+      );
       assert.equal(saved.result, undefined);
       await access(saved.worktree);
       if (failure === "closed") await access(saved.invocation!.path);
+      if (failure === "probe") {
+        assert.equal(saved.phase, "probing");
+        assert.equal(saved.invocation, undefined);
+        await access(saved.probe!.path);
+      }
       failing = false;
       const next = await fixture.run();
       assert.equal(next.summary.outcome, "succeeded", JSON.stringify(next));
       assert.deepEqual(fixture.closures, [52, 51, 48]);
       assert.equal(started.length, 2, "no automatic Session restart");
-      assert.deepEqual(resumed, failure === "subscribe" ? ["native-51"] : []);
+      assert.deepEqual(resumed, failure === "closed" ? [] : ["native-51"]);
       assert.equal(
         fixture.dispatched.filter((number) => number === 51).length,
         1,
@@ -129,7 +143,11 @@ for (const failure of ["subscribe", "closed"] as const) {
   );
 }
 
-for (const readiness of ["reported", "suppressed"] as const) {
+for (const readiness of [
+  "reported",
+  "suppressed",
+  "before acknowledgement",
+] as const) {
   await test(
     `Handoff observation with ${readiness} readiness ignores idle and revoked callbacks`,
     { timeout: 10_000 },
@@ -146,6 +164,31 @@ for (const readiness of ["reported", "suppressed"] as const) {
       const ready = deferred<void>();
       const probeReady = deferred<void>();
       const probeAck = deferred<void>();
+      const probeRead = deferred<void>();
+      const taskEntered = deferred<void>();
+      const taskAck = deferred<void>();
+      const taskRead = deferred<void>();
+      let probePath: string | undefined;
+      const originalRead = fs.readFile.bind(fs);
+      t.mock.method(
+        fs,
+        "readFile",
+        async (...args: Parameters<typeof fs.readFile>) => {
+          const result = await originalRead(...args);
+          if (args[0] === probePath) probeRead.resolve();
+          if (
+            args[0] === fixture.state.expectedPath &&
+            fixture.state.expectedPath
+          )
+            taskRead.resolve();
+          return result;
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
       const messages: AgentMessage[] = [];
       let callback!: (event: AgentEvent) => void;
       let released = false;
@@ -176,9 +219,13 @@ for (const readiness of ["reported", "suppressed"] as const) {
             messages.push(message);
             await base.sendMessage(handle, message);
             if (message.text.startsWith("Session Probe")) {
+              probePath = (await fixture.snapshot()).probe!.path;
               callback({ type: "input_ready" });
               probeReady.resolve();
               await probeAck.promise;
+            } else if (readiness === "before acknowledgement") {
+              taskEntered.resolve();
+              await taskAck.promise;
             }
           },
           async closeSession(handle) {
@@ -189,12 +236,20 @@ for (const readiness of ["reported", "suppressed"] as const) {
       };
       const running = fixture.run();
       await probeReady.promise;
+      await probeRead.promise; // The Handoff is actually read before acknowledgement.
       assert.equal(messages.length, 1);
       assert.equal(fixture.state.taskCount, 0);
       probeAck.resolve();
-      await waiting.promise;
+      await (readiness === "before acknowledgement"
+        ? taskEntered.promise
+        : waiting.promise);
       await task(fixture.state.expectedPath);
-      if (readiness === "reported") {
+      if (readiness === "before acknowledgement") {
+        callback({ type: "input_ready" });
+        await taskRead.promise;
+        assert.equal((await fixture.snapshot()).result, undefined);
+        taskAck.resolve();
+      } else if (readiness === "reported") {
         callback({ type: "input_ready" });
         callback({ type: "input_ready" });
       } else ready.resolve();
@@ -282,9 +337,15 @@ await test("subscription and closure cleanup retry the same original handle with
       async closeSession(handle) {
         assert.equal(handle, subscriptionHandle);
         assert.equal(releases, 2);
-        if (++closures === 1) throw new Error("close acknowledgement lost");
+        if (++closures === 1) {
+          await base.closeSession(handle);
+          throw new Error("close acknowledgement lost");
+        }
+        assert.equal(
+          fixture.state.closedTabs.filter((tab) => tab === handle).length,
+          1,
+        );
         // Already closed: the Adapter treats that as success.
-        await base.closeSession(handle);
       },
     } satisfies PlatformAdapter;
   };
@@ -292,6 +353,7 @@ await test("subscription and closure cleanup retry the same original handle with
   assert.match(result.summary.tickets![0]!.detail, /CI-ready/);
   assert.equal(releases, 2);
   assert.equal(closures, 2);
+  assert.equal(fixture.state.closedTabs.length, 1);
   assert.equal(fixture.state.taskCount, 1);
 });
 
@@ -300,10 +362,11 @@ await test("cancellation retries and reports incomplete subscription cleanup wit
   const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
     fixture.dependencies.adapter,
   );
-  const history = path.join(fixture.directory, "native-history.json");
-  await writeFile(history, "native conversation");
   const supervisor = {};
-  const open = new Set<object>([supervisor]);
+  const resources = new Map<object, { open: boolean; history: string[] }>([
+    [supervisor, { open: true, history: ["supervising Run"] }],
+  ]);
+  const observers = new Set<object>();
   let subscriptionHandle: object;
   let releases = 0;
   let disposed = false;
@@ -313,22 +376,32 @@ await test("cancellation retries and reports incomplete subscription cleanup wit
       ...base,
       async startSession(options) {
         const opened = await base.startSession(options);
-        open.add(opened.handle);
+        resources.set(opened.handle, { open: true, history: [] });
         return opened;
       },
       async subscribeSessionEvents(handle, onEvent) {
         subscriptionHandle = handle;
+        observers.add(handle);
         return async () => {
           releases++;
           onEvent({ type: "session_closed" });
           throw new Error("unsubscribe unavailable");
         };
       },
+      async sendMessage(handle, message) {
+        const resource = resources.get(handle)!;
+        assert.ok(resource.open);
+        resource.history.push(message.text);
+        await base.sendMessage(handle, message);
+      },
       async closeSession(handle) {
-        open.delete(handle);
+        resources.get(handle)!.open = false;
         await base.closeSession(handle);
       },
       async dispose() {
+        // Dispose only Run-owned observation resources, not native Sessions/history.
+        assert.ok(observers.has(subscriptionHandle!));
+        observers.clear();
         disposed = true;
       },
     } satisfies PlatformAdapter;
@@ -338,12 +411,70 @@ await test("cancellation retries and reports incomplete subscription cleanup wit
   assert.equal(result.summary.outcome, "cancelled");
   assert.equal(releases, 2);
   assert.ok(disposed);
-  assert.ok(open.has(subscriptionHandle!));
-  assert.ok(open.has(supervisor));
+  assert.equal(observers.size, 0);
+  const retained = resources.get(subscriptionHandle!)!;
+  assert.ok(retained.open);
+  assert.equal(retained.history.length, 2);
+  assert.match(retained.history[0]!, /^Session Probe/);
+  assert.match(retained.history[1]!, /^Implementation assignment/);
+  assert.deepEqual(resources.get(supervisor), {
+    open: true,
+    history: ["supervising Run"],
+  });
   assert.match(
     fixture.dependencies.messages.join("\n"),
     /Session subscription retained: Error: unsubscribe unavailable/,
   );
-  await access(history);
   await access((await fixture.snapshot()).worktree);
+});
+
+await test("closure during an initial Review Probe reconciles the original reviewer on rerun", async (t) => {
+  const fixture = await reviewRun(t);
+  const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
+    fixture.dependencies.adapter,
+  );
+  const callbacks = new Map<object, (event: AgentEvent) => void>();
+  const resumed: string[] = [];
+  let fail = true;
+  fixture.dependencies.adapter.createPlatformAdapter = async (...args) => {
+    const base = await factory(...args);
+    return {
+      ...base,
+      async subscribeSessionEvents(handle, callback) {
+        callbacks.set(handle, callback);
+        return async () => {
+          callbacks.delete(handle);
+        };
+      },
+      async sendMessage(handle, message) {
+        await base.sendMessage(handle, message);
+        if (
+          fail &&
+          message.text.startsWith("Session Probe") &&
+          message.text.includes("-review-probe-")
+        )
+          callbacks.get(handle)!({ type: "session_closed" });
+      },
+      async resumeSession(options) {
+        resumed.push(options.nativeSessionReference);
+        return base.resumeSession(options);
+      },
+    } satisfies PlatformAdapter;
+  };
+  const first = await fixture.run();
+  assert.equal(first.summary.outcome, "failed", JSON.stringify(first));
+  const saved = await fixture.snapshot();
+  assert.equal(saved.roles.review, undefined);
+  await access(saved.reviews![0]!.probe!.path);
+  assert.equal(saved.reviews![0]!.invocation, undefined);
+  fail = false;
+  const next = await fixture.run();
+  assert.match(next.summary.tickets![0]!.detail, /CI-ready/);
+  const current = await fixture.snapshot();
+  assert.equal(current.execution_id, saved.execution_id);
+  assert.equal(current.roles.review!.sessionid, "review-native/$&");
+  assert.equal(current.reviews![0]!.result?.outcome, "passed");
+  assert.equal(fixture.state.probeCount, 2);
+  assert.equal(fixture.state.taskCount, 1);
+  assert.ok(resumed.includes("review-native/$&"));
 });

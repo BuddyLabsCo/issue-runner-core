@@ -18,6 +18,7 @@ import type { ReadOperation } from "../run/discovery.ts";
 import {
   isNativeSessionReference,
   nativeSession,
+  pendingProbe,
   verifyNativeIdentity,
 } from "./native-identity.ts";
 import { renderPrompt } from "../prompts/load.ts";
@@ -202,7 +203,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         },
         submit: (action) =>
           input.submitText ? input.submitText(action) : action(),
-        sleep: () => conversation.wait(clock),
+        waitForHandoffPoll: () => conversation.waitForHandoffPoll(clock),
         rejected: (path, reason) =>
           operator.write(`Invalid Probe: ${reason}; rejected handoff=${path}`),
       });
@@ -210,8 +211,22 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       await persist();
     };
     // Reconcile an already published Probe before opening another Session.
-    if (!expected && stage.probe) {
-      const observed = await readHandoff(stage.probe.path);
+    if (!expected && pendingProbe(stage)) {
+      const file = stage.probe!.path;
+      let observed;
+      try {
+        if (
+          path.dirname(file) !== path.join(loaded.directory, "handoffs") ||
+          !path
+            .basename(file)
+            .startsWith(`${progress.ticket}-${purpose}-probe-`) ||
+          stage.superseded.includes(file)
+        )
+          throw new Error("Probe is not the current owned pre-Assignment path");
+        observed = await readHandoff(file);
+      } catch (cause) {
+        throw new Error("unable to recover: invalid native Probe", { cause });
+      }
       if (observed) {
         let ref: unknown;
         try {
@@ -255,6 +270,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         conversation.submit(
           text,
           stage.assignmentId ?? stage.invocation!.invocation_id,
+          stage.invocation!.path,
         );
       await (input.submitText ? input.submitText(submit) : submit());
       return true;
@@ -274,7 +290,9 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     for (;;) {
       signal?.throwIfAborted();
       if (opened) conversation.check();
-      const observed = await readHandoff(stage.invocation.path);
+      const observed = await conversation.readAssignmentHandoff(
+        stage.invocation.path,
+      );
       if (opened) conversation.check();
       if (observed === undefined && stage.pendingPrompt !== undefined) {
         if (!(await submitWork(stage.pendingPrompt))) return;
@@ -301,6 +319,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
           )
             throw error;
           const reason = error instanceof Error ? error.message : String(error);
+          conversation.settleAssignment();
           operator.write(`Invalid ${name} handoff: ${reason}`);
           stage.superseded.push(stage.invocation.path);
           stage.invocation = {
@@ -330,13 +349,13 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         }
         return;
       }
-      await conversation.wait(clock);
+      await conversation.waitForHandoffPoll(clock);
     }
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("unable to recover"))
       operator.write(error.message);
     throw error;
   } finally {
-    await conversation.releaseRetained(reportCleanup);
+    await conversation.revokeAndUnsubscribe(reportCleanup);
   }
 }

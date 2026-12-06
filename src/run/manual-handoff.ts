@@ -150,7 +150,8 @@ export async function reopenPrimaryTab(
               return file;
             },
             submit: (action) => action(),
-            sleep: () => conversation.wait(context.clock),
+            waitForHandoffPoll: () =>
+              conversation.waitForHandoffPoll(context.clock),
             rejected: (file, reason) =>
               context.operator.write(
                 `Invalid manual Probe: ${reason}; retained handoff=${file}`,
@@ -161,7 +162,7 @@ export async function reopenPrimaryTab(
     }
     verifyNativeIdentity(identity, saved.sessionid, progress, context.runId);
     conversation.check();
-    await conversation.release();
+    await conversation.unsubscribeEvents();
     await audit("succeeded", null);
   } catch (error) {
     conversation.revoke();
