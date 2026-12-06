@@ -313,6 +313,7 @@ export interface OperatorIO {
     message: string,
     signal?: AbortSignal,
     identity?: string,
+    allowsSkip?: boolean,
   ): Promise<string | null>;
 }
 

@@ -97,7 +97,7 @@ await test("a documentation Probe written while stopped requires a saved identit
   assert.equal(fixture.maintenance.creates, 1);
 });
 
-await test("a documentation Probe path without a handoff starts a new session", async (t) => {
+await test("an interrupted documentation Probe without a handoff requires explicit restart", async (t) => {
   const fixture = await documentationRun(t);
   const probe = fixture.state.onProbe;
   fixture.state.onProbe = () => {
@@ -110,12 +110,16 @@ await test("a documentation Probe path without a handoff starts a new session", 
   assert.equal(before.roles.documentation, undefined);
   fixture.dependencies.signal = new AbortController().signal;
   fixture.state.onProbe = probe;
+  fixture.dependencies.operator.pause = (message) => {
+    assert.match(message, /Enter to restart/);
+    return Promise.resolve("q");
+  };
   const probes = fixture.state.probeCount;
   const result = await fixture.run();
-  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.equal(result.summary.outcome, "cancelled", JSON.stringify(result));
   assert.equal((await fixture.snapshot()).execution_id, before.execution_id);
-  assert.equal(fixture.state.probeCount, probes + 1);
-  assert.equal(fixture.state.taskCount, 1);
+  assert.equal(fixture.state.probeCount, probes);
+  assert.equal(fixture.state.taskCount, 0);
 });
 
 await test("no_change with actual changes is corrected before closure and cleanup", async (t) => {

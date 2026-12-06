@@ -9,7 +9,7 @@ import { executeCli } from "../../src/cli.ts";
 import { createProject, validConfig } from "../support/cli-project.ts";
 import {
   createCliDependencies,
-  terminalModule,
+  adapterModule,
 } from "../support/cli-dependencies.ts";
 
 const command = [
@@ -93,7 +93,7 @@ await test("one standalone implementation persists verified completion before cl
         effects.push(`sleep:${ms}`);
       },
     },
-    terminal: terminalModule({
+    adapter: adapterModule({
       ...deps.terminalPlugin,
       async createTab(options) {
         assert.equal(options.cwd, worktree);
@@ -110,6 +110,11 @@ await test("one standalone implementation persists verified completion before cl
         if (!effects.includes("start")) {
           effects.push("start");
           assert.equal(chord, "Enter");
+          return;
+        }
+        if (text === 'any-cli --resume "native/$&/$`/$\'/session"') {
+          assert.equal(chord, "Enter");
+          effects.push("manual resume");
           return;
         }
         assert.equal(chord, "Shift+Enter");
@@ -172,12 +177,12 @@ await test("one standalone implementation persists verified completion before cl
     "verify",
     "open",
     "start",
-    "sleep:10000",
     "probe",
     "task",
     "verify",
     "close",
   ]);
+  assert.ok(effects.includes("manual resume"));
   assert.ok(await readFile(handoff, "utf8"));
   assert.equal(
     deps.messages.some((message) => message.includes("sessionid=pending")),

@@ -155,7 +155,7 @@ await test("publication sends the accepted multiline metadata directly and recor
     "poll",
     "poll",
   ]);
-  assert.deepEqual(polls, [40_000, 50_000]);
+  assert.deepEqual(polls, [30_000, 40_000]);
   assert.equal(
     (await fixture.snapshot()).publication?.repositoryId,
     repository.id,

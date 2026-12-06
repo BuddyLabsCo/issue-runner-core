@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
-import { terminalModule } from "../support/cli-dependencies.ts";
+import { adapterModule } from "../support/cli-dependencies.ts";
 import assert from "node:assert/strict";
 import { readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -142,7 +142,7 @@ await test("a valid active result wins over a legacy pending correction before n
   const result = await executeCli(implementationCommand, {
     ...fixture.dependencies,
     signal: new AbortController().signal,
-    terminal: terminalModule({
+    adapter: adapterModule({
       ...fixture.dependencies.terminalPlugin,
       async createTab() {
         assert.fail("valid active output must precede pending feedback");
@@ -486,7 +486,7 @@ for (const invalid of [
     const result = await executeCli(implementationCommand, {
       ...fixture.dependencies,
       signal: new AbortController().signal,
-      terminal: terminalModule({
+      adapter: adapterModule({
         ...fixture.dependencies.terminalPlugin,
         async createTab() {
           assert.fail("invalid retry checkpoints cannot dispatch follow-ups");

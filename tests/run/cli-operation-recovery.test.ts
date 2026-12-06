@@ -324,7 +324,7 @@ for (const applied of ["label", "runner", "both"] as const) {
         : [`write:${applied === "runner"}:${applied === "label"}`]),
     ]);
     assert.deepEqual(fixture.dependencies.pauses, []);
-    assert.deepEqual(fixture.state.sleeps, [1_000, 10_000, 30_000]);
+    assert.deepEqual(fixture.state.sleeps, [1_000, 30_000]);
     assert.equal(fixture.state.taskCount, 1);
     const audit = await readFile(result.logPath!, "utf8");
     assert.deepEqual(
@@ -394,7 +394,13 @@ for (const operation of ["createTab", "onInput", "closeTab"] as const) {
     };
     fixture.dependencies.operator.pause = async (message) => {
       fixture.dependencies.pauses.push(message);
-      assert.match(message, /timed out.*partial/);
+      if (operation === "createTab") {
+        assert.match(message, /restart the entire Issue/);
+        assert.match(
+          fixture.dependencies.messages.join("\n"),
+          /timed out.*partial/,
+        );
+      } else assert.match(message, /timed out.*partial/);
       return "q";
     };
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -437,7 +443,11 @@ await test("failed tab creation pauses before an explicitly authorized new resou
   };
   fixture.dependencies.operator.pause = async (message) => {
     fixture.dependencies.pauses.push(message);
-    assert.match(message, /createTab response lost/);
+    assert.match(message, /restart the entire Issue/);
+    assert.match(
+      fixture.dependencies.messages.join("\n"),
+      /createTab response lost/,
+    );
     assert.equal(attempts, 1);
     assert.equal(fixture.state.submissions.length, 0);
     return "";

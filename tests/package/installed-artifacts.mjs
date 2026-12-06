@@ -6,13 +6,9 @@ import {
   readFileSync,
   readdirSync,
   statSync,
-  rmSync,
-  writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { installEnhancement } from "../fixtures/enhancement-installation.mjs";
+import { basename, join } from "node:path";
 
 /**
  * @param {import("node:test").TestContext} t
@@ -69,53 +65,17 @@ export async function testInstalledArtifacts(
       ])
         assert.ok(existsSync(join(launch, "demo", file)), file);
 
-      const terminalFile = join(plugin, "terminal.js");
-      const original = readFileSync(terminalFile, "utf8");
-      const enhancement = join(dirname(plugin), "issue-runner-agent-codebuddy");
-      try {
-        writeFileSync(
-          terminalFile,
-          'export const contractVersion = 2; export function createTerminalPlugin() { throw new Error("terminal factory reached"); }',
-        );
-        for (const mode of ["absent", "mismatch", "broken"]) {
-          if (mode !== "absent")
-            installEnhancement(
-              dirname(plugin),
-              mode === "mismatch"
-                ? 'export const contractVersion = 99; export function createEnhancement() { throw new Error("mismatched factory invoked"); }'
-                : 'throw new Error("installed import failure");',
-              "codebuddy",
-            );
-          assert.throws(
-            () => cli(["run", "--project", "demo", "--parent", "48"]),
-            (error) => {
-              assert.ok(
-                error && typeof error === "object" && "stdout" in error,
-              );
-              const output = String(error.stdout);
-              if (mode === "broken") {
-                assert.match(
-                  output,
-                  /Unable to load issue-runner-agent-codebuddy: installed import failure/,
-                );
-                assert.doesNotMatch(output, /terminal factory reached/);
-              } else {
-                assert.match(output, /terminal factory reached/);
-                assert.doesNotMatch(output, /mismatched factory invoked/);
-                if (mode === "mismatch")
-                  assert.match(
-                    output,
-                    /Skipping issue-runner-agent-codebuddy.*contractVersion 99.*base startup/,
-                  );
-              }
-              return true;
-            },
+      assert.throws(
+        () => cli(["run", "--project", "demo", "--parent", "48"]),
+        (error) => {
+          assert.ok(error && typeof error === "object" && "stdout" in error);
+          assert.match(
+            String(error.stdout),
+            /informational commands and init must not call the factory/,
           );
-        }
-      } finally {
-        writeFileSync(terminalFile, original);
-        rmSync(enhancement, { recursive: true, force: true });
-      }
+          return true;
+        },
+      );
     },
   );
   await t.test(
@@ -154,75 +114,6 @@ export async function testInstalledArtifacts(
       assert.equal(
         readFileSync(join(plugin, "output/consumer.mjs"), "utf8").trim(),
         "export {};",
-      );
-      runNode(
-        [
-          "--input-type=module",
-          "--eval",
-          `
-        import assert from "node:assert/strict";
-        import { terminalModule, enhancementModule, events } from "./output/implementations.mjs";
-        const { executionTerminal } = await import(${JSON.stringify(pathToFileURL(join(core, "dist/run/cleanup.js")).href)});
-        const policies = [];
-        const execution = executionTerminal({
-          terminal: await terminalModule.createTerminalPlugin({}),
-          progress: { ticket: 205, phase: "implementing" },
-          async read(operation, target, action, settings) {
-            policies.push([operation, settings?.retry]);
-            return action();
-          }
-        });
-        const { terminal } = execution;
-        const pauses = [];
-        const context = { cwd: process.cwd(), env: { CUSTOM: "literal $&" }, enhancementPause: (id, message) => pauses.push([id, message]) };
-        const options = { ...context, label: "consumer", submitKey: "Shift+Enter", signal: new AbortController().signal };
-        const { handle: tab, io } = await terminal.createTab(options);
-        assert.equal(await terminal.execute(tab, "configured start"), undefined);
-        await terminal.execute(tab, "configured resume native/$&");
-        assert.equal(await io.read(), "visible plain text");
-        await execution.submitText(() => io.submitText("task"));
-        await io.sendKeys(["Control+C", "Right"]);
-        await terminal.closeTab(tab);
-        assert.deepEqual(events.splice(0), [
-          ["terminal factory", {}], ["createTab", tab, options],
-          ["execute", tab, "configured start", "Right", "Enter"],
-          ["execute", tab, "configured resume native/$&", "Right", "Enter"],
-          ["submitText", tab, "task", "Right", "Shift+Enter"],
-          ["sendKeys", tab, ["Control+C", "Right"]], ["closeTab", tab]
-        ]);
-        await assert.rejects(terminal.closeTab(tab), /Unknown Issue Runner Tab/);
-        await assert.rejects(io.read(), /Unknown Runner Tab/);
-        assert.deepEqual(policies, [["create_tab", "manual"], ["execute_agent", "manual"], ["execute_agent", "manual"], ["submit_text", "never"]]);
-        const hostEvents = [];
-        let output = "native-ref";
-        const host = {
-          async read() { return output; },
-          async submitText(text) { hostEvents.push(["text", text]); },
-          async sendKeys(keys) { hostEvents.push(["keys", keys]); },
-        };
-        const enhancement = await enhancementModule.createEnhancement(host, async (id) => { hostEvents.push(["recovery", id]); }, context, { enabled: true });
-        await enhancement.startMonitoring();
-        assert.equal(await enhancement.waitUntilReady(), "native-ref");
-        assert.equal(await enhancement.waitUntilReady(), "native-ref");
-        assert.equal(enhancement.onAssignment({ id: "assignment-1", expectedFile: "/assigned.json" }), undefined);
-        await enhancement.enhancementResume("assignment-1");
-        assert.deepEqual(pauses, [["assignment-1", "Human action needed"]]);
-        output = "";
-        await assert.rejects(enhancement.waitUntilReady(), /Not ready/);
-        await enhancement.stop();
-        await assert.rejects(enhancement.waitUntilReady(), /Monitoring is stopped/);
-        output = "another-ref";
-        await enhancement.startMonitoring("saved-ref");
-        assert.equal(await enhancement.waitUntilReady(), "saved-ref");
-        await enhancement.stop();
-        assert.deepEqual(events, [["enhancement factory", context, { enabled: true }], ["assignment", { id: "assignment-1", expectedFile: "/assigned.json" }], ["resume", "assignment-1"]]);
-        assert.deepEqual(hostEvents, [
-          ["keys", ["Right", "Enter"]], ["text", "readiness marker"], ["recovery", "assignment-1"],
-          ["keys", ["Right", "Enter"]], ["text", "readiness marker"]
-        ]);
-      `,
-        ],
-        plugin,
       );
     },
   );

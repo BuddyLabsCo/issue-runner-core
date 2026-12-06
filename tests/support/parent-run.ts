@@ -15,7 +15,7 @@ import type {
 import { createProject, validConfig } from "./cli-project.ts";
 import {
   createCliDependencies,
-  terminalModule,
+  adapterModule,
   type TestTerminal,
 } from "./cli-dependencies.ts";
 import { committed, publish } from "./implementation-run.ts";
@@ -131,7 +131,7 @@ export async function parentRun(
         return structuredClone(worktrees.get(input.worktree)!);
       },
     },
-    terminal: terminalModule(terminalPlugin),
+    adapter: adapterModule(terminalPlugin),
     terminalPlugin,
   };
   dependencies.codeHost.readDeliveryIssue = tracker.getTicket.bind(tracker);

@@ -108,7 +108,6 @@ await test("restarted automatic documentation keeps its Batch association throug
   assert.deepEqual(restarted.roles, {
     documentation: {
       sessionid: "native-101",
-      agent: "custom-agent",
       resume: 'any-cli --resume "native-101"',
     },
   });

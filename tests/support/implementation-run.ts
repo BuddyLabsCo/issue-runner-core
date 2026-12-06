@@ -16,7 +16,7 @@ import type {
 import { createProject, validConfig } from "./cli-project.ts";
 import {
   createCliDependencies,
-  terminalModule,
+  adapterModule,
   type TestTerminal,
 } from "./cli-dependencies.ts";
 
@@ -68,7 +68,7 @@ export async function implementationRun(
   t: TestContext,
   config: typeof validConfig & {
     workflow?: { review?: boolean; maxReviewRounds?: number };
-    terminalPlugins?: Record<string, unknown>;
+    platformAdapter?: Record<string, unknown>;
   } = validConfig,
 ) {
   const { root, directory } = await createProject(t, {
@@ -151,7 +151,9 @@ export async function implementationRun(
       const manual = state.manualTabs.find((tab) => tab.handle === handle);
       if (manual) {
         manual.commands.push(command);
-        return;
+        return Object.values((await snapshot()).roles).find(
+          (role) => role.resume === command,
+        )?.sessionid;
       }
       return deps.terminalPlugin.execute.call(this, handle, command);
     },
@@ -186,7 +188,7 @@ export async function implementationRun(
     ...deps,
     signal: controller.signal,
     terminalPlugin: terminal,
-    terminal: terminalModule(terminal),
+    adapter: adapterModule(terminal),
     tracker: {
       ...deps.tracker,
       async getTicket() {

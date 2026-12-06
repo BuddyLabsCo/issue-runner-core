@@ -245,7 +245,7 @@ await test("progress stays silent during Probes and reports native identity and 
       false,
     );
     if (fixture.state.probeCount === 1)
-      await publish(String(assignment.path), { sessionid: "latest" });
+      await publish(String(assignment.path), {});
     else await probe(assignment);
   };
   let original = "";

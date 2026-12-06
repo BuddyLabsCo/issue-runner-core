@@ -258,7 +258,8 @@ export async function restoreExecution(input: {
             "invocation",
             "pendingPrompt",
             "sessionid",
-            "agent",
+            "launchPending",
+            "assignmentId",
             "resume",
             "result",
             "pr_title",
@@ -386,6 +387,10 @@ function validateRetryProgress(progress: ImplementationProgress): void {
     ];
     // Ignore obsolete Agent policy without discarding unrelated saved progress.
     for (const stage of stages) {
+      if (stage.assignmentId !== undefined && !nonempty(stage.assignmentId))
+        throw new Error(
+          "unable to recover: invalid persisted Assignment identity",
+        );
       for (const key of [
         "corrections",
         "correctionNotBefore",
@@ -407,6 +412,8 @@ function validateRetryProgress(progress: ImplementationProgress): void {
         throw new Error("invalid operation budget or delay");
     }
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith("unable to recover"))
+      throw error;
     throw new Error("unable to recover: invalid retry progress", {
       cause: error,
     });

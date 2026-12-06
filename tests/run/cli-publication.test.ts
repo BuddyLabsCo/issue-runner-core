@@ -167,6 +167,10 @@ await test("failure to reopen the manual tab does not change the publication out
       throw new Error("terminal unavailable");
     return create(options);
   };
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /Manual takeover failed/);
+    return "";
+  };
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "incomplete");
   assert.ok(
@@ -295,8 +299,8 @@ await test("required checks wait 30 seconds for discovery, then poll pending che
   ];
   const result = await fixture.run();
   assert.match(result.summary.tickets![0]!.detail, /CI-ready/u);
-  assert.deepEqual(fixture.publicationState.discoveries, [40_000, 50_000]);
-  assert.deepEqual(fixture.state.sleeps, [10_000, 30_000, 10_000]);
+  assert.deepEqual(fixture.publicationState.discoveries, [30_000, 40_000]);
+  assert.deepEqual(fixture.state.sleeps, [30_000, 10_000]);
   assert.equal(
     (await fixture.snapshot()).publication?.checks?.[0]?.bucket,
     "pass",
@@ -317,7 +321,7 @@ await test("required-check timeout uses configured minutes and operator retry wi
     return "";
   };
   assert.match((await fixture.run()).summary.tickets![0]!.detail, /CI-ready/u);
-  assert.deepEqual(fixture.state.sleeps, [10_000, 30_000, 10_000, 5_000]);
+  assert.deepEqual(fixture.state.sleeps, [30_000, 10_000, 5_000]);
   assert.equal(fixture.publicationState.creations, 1);
 });
 

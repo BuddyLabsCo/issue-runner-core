@@ -1,13 +1,11 @@
 import { executeCli } from "./cli.ts";
 import { TerminalOperator } from "./adapters/terminal.ts";
-import type { TerminalPluginModule } from "./terminal.ts";
+import type { PlatformAdapterModule } from "./adapter.ts";
 
 export interface CliOptions {
   commandName: string;
   commandVersion: string;
-  terminal: TerminalPluginModule;
-  terminalPackageRoot: string;
-  terminalCliEntry: string;
+  adapter: PlatformAdapterModule;
 }
 
 export async function runCli(options: CliOptions): Promise<void> {

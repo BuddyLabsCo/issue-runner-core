@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
   committed,
@@ -8,11 +9,8 @@ import {
 } from "../support/implementation-run.ts";
 import { validConfig } from "../support/cli-project.ts";
 
-await test("base startup checkpoints an execute reference after the startup delay without a Probe", async (t) => {
-  const fixture = await implementationRun(t, {
-    ...validConfig,
-    terminalPlugins: { agentStartDelay: 0.125 },
-  });
+await test("base startup checkpoints an Adapter reference without a Probe", async (t) => {
+  const fixture = await implementationRun(t);
   const reference = "  native/$&/$`/$'/startup  ";
   const order: string[] = [];
   fixture.dependencies.terminalPlugin.execute = async (_tab, command) => {
@@ -28,7 +26,7 @@ await test("base startup checkpoints an execute reference after the startup dela
     const saved = await fixture.snapshot();
     assert.deepEqual(saved.roles.implement, {
       sessionid: reference,
-      agent: validConfig.agents.implement.agent,
+
       resume: validConfig.agents.implement.resume.replaceAll(
         "{sessionref}",
         () => reference,
@@ -40,7 +38,7 @@ await test("base startup checkpoints an execute reference after the startup dela
   };
   const result = await fixture.run();
   assert.match(result.summary.tickets![0]!.detail, /CI-ready/u);
-  assert.deepEqual(order.slice(0, 3), ["command", "sleep:125", "task"]);
+  assert.deepEqual(order.slice(0, 2), ["command", "task"]);
   assert.equal(fixture.state.probeCount, 0);
   const saved = await fixture.snapshot();
   assert.equal(saved.roles.implement?.sessionid, reference);
@@ -49,7 +47,10 @@ await test("base startup checkpoints an execute reference after the startup dela
 
 await test("base startup without an execute reference still uses a Probe", async (t) => {
   const fixture = await implementationRun(t);
-  fixture.dependencies.terminalPlugin.execute = async () => undefined;
+  fixture.dependencies.terminalPlugin.execute = async (_tab, command) =>
+    command === validConfig.agents.implement.start
+      ? undefined
+      : "probe-derived";
   fixture.state.onProbe = async (assignment) => {
     await publish(String(assignment.path), { sessionid: "probe-derived" });
   };
@@ -142,10 +143,16 @@ await test("resume rejects a mismatched execute reference before submitting work
     dispatched += 1;
     controller.abort();
   };
+  fixture.dependencies.operator.pause = async () => "q";
   const result = await fixture.run();
-  assert.equal(result.summary.outcome, "failed");
-  assert.match(result.summary.failure!, /Invalid native session identity/u);
+  assert.equal(result.summary.outcome, "cancelled");
+  assert.ok(fixture.dependencies.messages.includes("unable to recover"));
   assert.deepEqual(commands, [`any-cli --resume "${reference}"`]);
+  const audit = await readFile(result.logPath!, "utf8");
+  assert.match(
+    audit,
+    /expected \\"native\/resume\/reference\\".*observed \\"different-native\\"/,
+  );
   assert.equal(dispatched, 0);
   assert.equal(fixture.state.probeCount, 0);
   assert.equal(
@@ -163,9 +170,10 @@ for (const reference of ["latest", null, 42]) {
     const fixture = await implementationRun(t);
     fixture.dependencies.terminalPlugin.execute = async () =>
       reference as unknown as string;
+    fixture.dependencies.operator.pause = async () => "q";
     const result = await fixture.run();
-    assert.equal(result.summary.outcome, "failed");
-    assert.match(result.summary.failure!, /Invalid native session identity/u);
+    assert.equal(result.summary.outcome, "cancelled");
+    assert.ok(fixture.dependencies.messages.includes("unable to recover"));
     assert.equal(fixture.state.probeCount, 0);
     assert.equal(fixture.state.taskCount, 0);
     assert.equal((await fixture.snapshot()).roles.implement, undefined);

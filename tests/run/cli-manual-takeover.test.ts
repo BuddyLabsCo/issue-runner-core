@@ -1,0 +1,258 @@
+/* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
+import assert from "node:assert/strict";
+import test from "node:test";
+import { access, readFile } from "node:fs/promises";
+import { AuditLog } from "../../src/audit.ts";
+import type { ConfirmationStatus } from "../../src/run/confirmations.ts";
+import { publicationRun } from "../support/publication-run.ts";
+import { executeCli } from "../../src/cli.ts";
+import {
+  committed,
+  implementationCommand,
+  implementationRun,
+  publish,
+} from "../support/implementation-run.ts";
+import { promptAssignment } from "../support/prompt-assignment.ts";
+
+for (const scenario of [
+  "missing",
+  "probe-mismatch",
+  "returned-mismatch",
+  "malformed-handle",
+  "audit-cancel",
+  "audit-abort",
+  "audit-cancel-close-fails",
+  "unsupported-response",
+] as const) {
+  await test(`manual takeover ${scenario} validates exact identity without business dispatch`, async (t) => {
+    const fixture = await implementationRun(t);
+    const handle = {};
+    const manual = {};
+    const reference = "verified-native";
+    let manualMessages = 0;
+    let manualClosed = 0;
+    let pauses = 0;
+    const auditFailure = scenario.startsWith("audit-");
+    const mismatchedReturn =
+      scenario === "returned-mismatch" ||
+      auditFailure ||
+      scenario === "unsupported-response";
+    if (auditFailure) {
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- The mock calls the original with its instance.
+      const append = AuditLog.prototype.append;
+      t.mock.method(
+        AuditLog.prototype,
+        "append",
+        async function (
+          this: AuditLog,
+          event: Parameters<AuditLog["append"]>[0],
+        ) {
+          if (
+            event.phase === "manual_takeover" &&
+            event.result === "failed" &&
+            event.error?.includes("wrong-native")
+          ) {
+            if (scenario === "audit-abort") fixture.controller.abort();
+            throw new Error("manual takeover audit unavailable");
+          }
+          return append.call(this, event);
+        },
+      );
+    }
+    let active: string | undefined;
+    const pauseIds: (string | undefined)[] = [];
+    Object.assign(fixture.dependencies.operator, {
+      confirmationStatus(status: ConfirmationStatus) {
+        active = status.active?.id;
+      },
+    });
+    fixture.dependencies.operator.pause = async (message) => {
+      pauses++;
+      pauseIds.push(active);
+      if (scenario.startsWith("audit-cancel")) {
+        assert.match(message, /Audit write failed/);
+        return "q";
+      }
+      assert.match(message, /Manual takeover failed/);
+      return scenario === "unsupported-response" && pauses === 1 ? "s" : "";
+    };
+    const result = await executeCli(implementationCommand, {
+      ...fixture.dependencies,
+      adapter: {
+        contractVersion: 1,
+        async createPlatformAdapter() {
+          return {
+            async dispose() {
+              /* No Run-level resources. */
+            },
+            async startSession() {
+              return { handle, nativeSessionReference: reference };
+            },
+            async resumeSession() {
+              if (scenario === "malformed-handle")
+                return {
+                  handle: null as unknown as object,
+                  nativeSessionReference: reference,
+                };
+              return {
+                handle: manual,
+                ...(mismatchedReturn
+                  ? { nativeSessionReference: "wrong-native" }
+                  : {}),
+              };
+            },
+            async sendMessage(target, message) {
+              if (target === handle) {
+                fixture.state.evidence.commits = committed().commits;
+                await publish(
+                  (await fixture.snapshot()).invocation!.path,
+                  committed(),
+                );
+              } else {
+                assert.equal(target, manual);
+                manualMessages++;
+                assert.match(message.text, /^Session Probe/);
+                await publish(String(promptAssignment(message.text).path), {
+                  sessionid:
+                    scenario === "probe-mismatch" ? "wrong-native" : reference,
+                });
+              }
+            },
+            async closeSession(target) {
+              if (target === manual) {
+                manualClosed++;
+                if (scenario === "audit-cancel-close-fails")
+                  throw new Error("manual close unavailable");
+              } else assert.equal(target, handle);
+            },
+          };
+        },
+      },
+    });
+    assert.match(result.summary.tickets![0]!.detail, /CI-ready/);
+    assert.equal(
+      manualMessages,
+      scenario === "missing" || scenario === "probe-mismatch" ? 1 : 0,
+    );
+    assert.equal(
+      pauses,
+      scenario === "missing" || scenario === "audit-abort"
+        ? 0
+        : scenario === "unsupported-response"
+          ? 2
+          : 1,
+    );
+    if (auditFailure) {
+      assert.equal(result.summary.outcome, "cancelled");
+      assert.match(
+        fixture.dependencies.messages.join("\n"),
+        /expected "verified-native", observed "wrong-native"/,
+      );
+    }
+    if (scenario === "unsupported-response") {
+      assert.ok(fixture.dependencies.messages.includes("Unsupported input."));
+      assert.ok(pauseIds[0]);
+      assert.deepEqual(pauseIds, [pauseIds[0], pauseIds[0]]);
+    }
+    if (scenario === "audit-cancel-close-fails") {
+      assert.match(
+        fixture.dependencies.messages.join("\n"),
+        /Rejected manual Session retained: Error: manual close unavailable/,
+      );
+      assert.match(
+        await readFile(result.logPath!, "utf8"),
+        /manual close unavailable/,
+      );
+    }
+    assert.equal(
+      manualClosed,
+      mismatchedReturn || scenario === "probe-mismatch" ? 1 : 0,
+    );
+    const saved = await fixture.snapshot();
+    assert.equal(saved.roles.implement!.sessionid, reference);
+    await access(saved.worktree);
+    const audit = await readFile(result.logPath!, "utf8");
+    if (scenario.endsWith("mismatch") || scenario === "unsupported-response") {
+      assert.match(
+        audit,
+        /expected \\"verified-native\\".*observed \\"wrong-native\\"/,
+      );
+    }
+    if (scenario === "probe-mismatch") {
+      assert.ok(
+        result.summary.retainedEvidence!.some(({ paths }) =>
+          paths.some((file) => file.includes("manual-probe")),
+        ),
+      );
+    }
+  });
+}
+
+await test("cancelled publication can finish an asynchronous manual Probe in its independent Session", async (t) => {
+  const fixture = await publicationRun(t);
+  const handle = {};
+  const manual = {};
+  const reference = "verified-native";
+  let probePath: string | undefined;
+  let manualSignal: AbortSignal | undefined;
+  let polls = 0;
+  let manualClosed = 0;
+  fixture.publicationState.onPush = async () => fixture.controller.abort();
+  fixture.dependencies.clock.sleep = async (
+    ms: number,
+    signal?: AbortSignal,
+  ) => {
+    assert.equal(ms, 250);
+    assert.equal(signal, manualSignal);
+    assert.equal(signal?.aborted, false);
+    assert.ok(fixture.controller.signal.aborted);
+    assert.ok(probePath);
+    polls++;
+    await publish(probePath, { sessionid: reference });
+  };
+  const result = await executeCli(implementationCommand, {
+    ...fixture.dependencies,
+    adapter: {
+      contractVersion: 1,
+      async createPlatformAdapter() {
+        return {
+          async startSession() {
+            return { handle, nativeSessionReference: reference };
+          },
+          async resumeSession(options) {
+            manualSignal = options.signal;
+            return { handle: manual };
+          },
+          async sendMessage(target, message) {
+            if (target === handle) {
+              fixture.state.evidence.commits = committed().commits;
+              await publish(
+                (await fixture.snapshot()).invocation!.path,
+                committed(),
+              );
+            } else {
+              assert.equal(target, manual);
+              assert.match(message.text, /^Session Probe/);
+              probePath = String(promptAssignment(message.text).path);
+            }
+          },
+          async closeSession(target) {
+            if (target === manual) manualClosed++;
+            else assert.equal(target, handle);
+          },
+          async dispose() {
+            /* No Run-level resources. */
+          },
+        };
+      },
+    },
+  });
+  assert.equal(result.summary.outcome, "cancelled");
+  assert.equal(polls, 1);
+  assert.equal(manualClosed, 0);
+  assert.equal(manualSignal?.aborted, false);
+  assert.match(
+    await readFile(result.logPath!, "utf8"),
+    /"phase":"manual_takeover".*"result":"succeeded"/,
+  );
+});

@@ -70,16 +70,13 @@ await test("legacy tokenEnv and unknown Core-owned keys are ignored without chan
   );
 });
 
-await test("omitted terminalPlugins supplies Core defaults", async (t) => {
+await test("omitted platformAdapter supplies an empty mapping", async (t) => {
   const { root } = await createProject(t);
   const loaded = await loadProject(root, "demo");
-  assert.deepEqual(loaded.config.terminalPlugins, {
-    agentStartDelay: 10,
-    enhancements: {},
-  });
+  assert.deepEqual(loaded.config.platformAdapter, {});
 });
 
-await test("tagged terminalPlugins containers fail before external access", async (t) => {
+await test("tagged platformAdapter containers fail before external access", async (t) => {
   const { root, directory } = await createProject(t);
   for (const container of [
     "!!timestamp 2002-12-14",
@@ -88,21 +85,21 @@ await test("tagged terminalPlugins containers fail before external access", asyn
   ]) {
     await writeFile(
       path.join(directory, "config.yaml"),
-      `${stringify(validConfig)}\nterminalPlugins: ${container}\n`,
+      `${stringify(validConfig)}\nplatformAdapter: ${container}\n`,
     );
     const deps = createCliDependencies(root);
-    await assert.rejects(loadProject(root, "demo"), /terminalPlugins/);
+    await assert.rejects(loadProject(root, "demo"), /platformAdapter/);
     const result = await executeCli(run, deps);
     assert.equal(result.exitCode, 1, container);
     assert.equal(result.logPath, null);
     assert.deepEqual(deps.reads, []);
-    assert.deepEqual(deps.terminal.calls, []);
+    assert.deepEqual(deps.adapter.calls, []);
     assert.deepEqual(deps.effects, []);
   }
 });
 
-await test("terminalPlugins preserves plugin-owned nested values without installation checks", async (t) => {
-  const terminalPlugins = {
+await test("platformAdapter preserves plugin-owned nested values without installation checks", async (t) => {
+  const platformAdapter = {
     fake: {
       enhancement: "not-installed",
       options: [null, false, 0, "  native  "],
@@ -111,7 +108,7 @@ await test("terminalPlugins preserves plugin-owned nested values without install
   };
   const { root, directory } = await createProject(t, {
     ...validConfig,
-    terminalPlugins,
+    platformAdapter,
   });
   await appendFile(
     path.join(directory, "config.yaml"),
@@ -122,10 +119,8 @@ await test("terminalPlugins preserves plugin-owned nested values without install
 `,
   );
   const loaded = await loadProject(root, "demo");
-  assert.deepEqual(loaded.config.terminalPlugins, {
-    ...terminalPlugins,
-    agentStartDelay: 10,
-    enhancements: {},
+  assert.deepEqual(loaded.config.platformAdapter, {
+    ...platformAdapter,
     tagged: {
       timestamp: new Date("2002-12-14T00:00:00.000Z"),
       binary: Buffer.from("abc"),
@@ -157,9 +152,9 @@ await test("invalid configuration fails before any external reads or delivery re
       /tracker\.reservationLabel/,
     ],
     ...[null, [], "plugin", 1, false].map(
-      (terminalPlugins): [object, RegExp] => [
-        { terminalPlugins },
-        /terminalPlugins must be an object/,
+      (platformAdapter): [object, RegExp] => [
+        { platformAdapter },
+        /platformAdapter must be an object/,
       ],
     ),
     [{ operationRetry: -1 }, /operationRetry/],
@@ -211,24 +206,6 @@ await test("invalid configuration fails before any external reads or delivery re
       /exact \{sessionref\}/,
     ],
     [
-      {
-        agents: {
-          ...validConfig.agents,
-          implement: { ...agent, submitKey: " " },
-        },
-      },
-      /submitKey/,
-    ],
-    [
-      {
-        agents: {
-          ...validConfig.agents,
-          implement: { ...agent, options: { submitKey: "Enter" } },
-        },
-      },
-      /outside options/,
-    ],
-    [
       { codeHost: { ...validConfig.codeHost, adminMerge: "true" } },
       /adminMerge/,
     ],
@@ -254,7 +231,7 @@ await test("invalid configuration fails before any external reads or delivery re
     assert.equal(result.logPath, null);
     assert.deepEqual(deps.effects, []);
     assert.deepEqual(deps.reads, []);
-    assert.deepEqual(deps.terminal.calls, []);
+    assert.deepEqual(deps.adapter.calls, []);
     assert.deepEqual((await readdir(directory)).sort(), [
       "config.yaml",
       "prompts",
@@ -279,7 +256,7 @@ await test("Project selection uses only its named launch-directory child", async
     );
     assert.equal(result.exitCode, 1);
     assert.deepEqual(deps.reads, []);
-    assert.deepEqual(deps.terminal.calls, []);
+    assert.deepEqual(deps.adapter.calls, []);
   }
   const nested = createCliDependencies(path.join(root, "demo"));
   assert.equal(
@@ -323,7 +300,7 @@ await test("enabled purposes require their profiles, prompts, and maintenance me
     const deps = createCliDependencies(root);
     assert.equal((await executeCli(run, deps)).exitCode, 1);
     assert.deepEqual(deps.reads, []);
-    assert.deepEqual(deps.terminal.calls, []);
+    assert.deepEqual(deps.adapter.calls, []);
     await writeFile(file, saved);
   }
   for (const trigger of ["documentation", " Documentation "]) {
@@ -395,7 +372,7 @@ await test("Run modes are exclusive and auto-merge is restricted before external
       scope.join(" "),
     );
     assert.deepEqual(deps.reads, []);
-    assert.deepEqual(deps.terminal.calls, []);
+    assert.deepEqual(deps.adapter.calls, []);
     assert.deepEqual(deps.effects, []);
   }
 });

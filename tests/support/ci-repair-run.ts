@@ -162,7 +162,7 @@ export async function exhaustedLegacyCiRepair(t: TestContext) {
     ),
     branch: `sandcastle/run-${saved.ownership_id}/${suffix}`,
     sessionid: "ci-session-2",
-    agent: validConfig.agents.ciRepair.agent,
+
     resume: validConfig.agents.ciRepair.resume.replaceAll(
       "{sessionref}",
       () => "ci-session-2",

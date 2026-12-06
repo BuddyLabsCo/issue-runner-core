@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { testEnhancements } from "./enhancements.mjs";
 import { testInstalledArtifacts } from "./installed-artifacts.mjs";
 
 /**
@@ -38,19 +37,17 @@ export async function testTerminalCommand(
   writeFileSync(
     join(source, "command.js"),
     `#!/usr/bin/env node
-    import { realpathSync } from "node:fs";
-    import { fileURLToPath } from "node:url";
     import { runCli } from "issue-runner-core/cli";
-    import * as terminal from "./terminal.js";
-    await runCli({ commandName: "generic-terminal", commandVersion: "2.3.4", terminal, terminalPackageRoot: realpathSync(fileURLToPath(new URL(".", import.meta.url))), terminalCliEntry: realpathSync(fileURLToPath(import.meta.url)) });
+    import * as adapter from "./terminal.js";
+    await runCli({ commandName: "generic-terminal", commandVersion: "2.3.4", adapter });
   `,
   );
   writeFileSync(
     join(source, "terminal.js"),
     `
-    import { terminalContractVersion } from "issue-runner-core/terminal";
-    export const contractVersion = terminalContractVersion;
-    export async function createTerminalPlugin() {
+    import { adapterContractVersion } from "issue-runner-core/adapter";
+    export const contractVersion = adapterContractVersion;
+    export async function createPlatformAdapter() {
       throw new Error("informational commands and init must not call the factory");
     }
   `,
@@ -98,7 +95,6 @@ export async function testTerminalCommand(
       typeof installed.dependencies === "object",
   );
   assert.deepEqual(Object.keys(installed.dependencies), ["generic-terminal"]);
-  await testEnhancements(t, { core, plugin, prefix, launch, runNode });
   await testInstalledArtifacts(t, {
     core,
     plugin,

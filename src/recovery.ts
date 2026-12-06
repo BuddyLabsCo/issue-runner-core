@@ -21,7 +21,6 @@ export function sameRepositoryName(value: unknown, expected: string): boolean {
 
 export interface NativeSession {
   sessionid: string;
-  agent: string;
   resume: string;
 }
 
@@ -51,7 +50,8 @@ export interface ReviewResult {
 
 export interface StageProgress<R> {
   sessionid?: string;
-  agent?: string;
+  launchPending?: boolean;
+  assignmentId?: string;
   resume?: string;
   probe?: { path: string };
   invocation?: Invocation;
