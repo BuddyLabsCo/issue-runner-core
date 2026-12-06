@@ -19,6 +19,7 @@
     "newLine": "lf",
     "noEmitOnError": true,
     "paths": {
+      "issue-runner-core/adapter": ["./src/adapter.ts"],
       "issue-runner-core/terminal": ["./src/terminal.ts"],
       "issue-runner-core/cli": ["./src/cli-entry.ts"]
     }
