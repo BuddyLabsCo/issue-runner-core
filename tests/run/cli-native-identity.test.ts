@@ -369,7 +369,9 @@ await test("a Probe path without a handoff starts a new session with the current
   const commands: string[] = [];
   fixture.dependencies.terminalPlugin.execute = async (_tab, command) => {
     commands.push(command);
-    return "current-review-native";
+    return command === "changed-review-cli start"
+      ? "current-review-native"
+      : saved.roles.implement!.sessionid;
   };
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));

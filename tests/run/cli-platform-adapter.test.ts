@@ -9,14 +9,17 @@ import type {
   PlatformAdapterModule,
   AgentMessage,
 } from "../../src/adapter.ts";
-import { readFile, stat } from "node:fs/promises";
+import { access, readFile, stat } from "node:fs/promises";
 import {
   committed,
   deferred,
   implementationCommand,
   implementationRun,
+  onlyRunId,
   publish,
 } from "../support/implementation-run.ts";
+import path from "node:path";
+import { child, parentRun } from "../support/parent-run.ts";
 import { promptAssignment } from "../support/prompt-assignment.ts";
 
 const run = ["run", "--project", "demo", "--parent", "48"];
@@ -70,12 +73,14 @@ await test("CLI passes opaque settings and disposes the transferred Adapter", as
 
 await test("invalid modules and methods fail before any workflow effect", async (t) => {
   const { root } = await createProject(t);
+  let wrongVersionCalls = 0;
   for (const module of [
     null,
     {
       contractVersion: 2,
       createPlatformAdapter() {
-        assert.fail("wrong version");
+        wrongVersionCalls++;
+        return Promise.resolve(unusedAdapter());
       },
     },
     { contractVersion: 1 },
@@ -103,7 +108,10 @@ await test("invalid modules and methods fail before any workflow effect", async 
     assert.equal(result.logPath, null);
     assert.deepEqual(deps.effects, []);
     assert.deepEqual(deps.reads, []);
+    if (module?.contractVersion === 2)
+      assert.match(result.summary.failure!, /contractVersion 1/);
   }
+  assert.equal(wrongVersionCalls, 0);
 });
 
 await test("a late Adapter transfer after cancellation is disposed once", async (t) => {
@@ -294,4 +302,163 @@ await test("uncertain initial launch retains its diagnostic and requires explici
   assert.equal(next.summary.outcome, "cancelled");
   assert.equal(launches, 1);
   assert.deepEqual(await fixture.snapshot(), checkpoint);
+});
+
+for (const identity of [
+  "",
+  " ",
+  "latest",
+  "last",
+  "live_run_id",
+  "ownership_id",
+  "execution_id",
+  null,
+  42,
+]) {
+  await test(`invalid initial Probe identity ${String(identity)} pauses before business dispatch and retains evidence`, async (t) => {
+    const fixture = await implementationRun(t);
+    fixture.state.onProbe = async (assignment) => {
+      await publish(String(assignment.path), {
+        sessionid:
+          identity === "live_run_id"
+            ? await onlyRunId(fixture.directory)
+            : identity === "ownership_id" || identity === "execution_id"
+              ? (await fixture.snapshot())[identity]
+              : identity,
+      });
+    };
+    let pauses = 0;
+    fixture.dependencies.operator.pause = async () => {
+      pauses++;
+      return "q";
+    };
+    const result = await fixture.run();
+    assert.equal(result.summary.outcome, "cancelled");
+    assert.equal(pauses, 1);
+    assert.equal(fixture.state.probeCount, 1);
+    assert.equal(fixture.state.taskCount, 0);
+    assert.deepEqual(fixture.state.closedTabs, []);
+    const saved = await fixture.snapshot();
+    assert.equal(saved.roles.implement, undefined);
+    assert.ok(saved.launchPending);
+    await access(saved.worktree);
+    await access(saved.probe!.path);
+    assert.match(
+      await readFile(result.logPath!, "utf8"),
+      /Invalid native session identity/,
+    );
+  });
+}
+
+for (const assignmentId of ["", 42, null]) {
+  await test(`malformed restored Assignment ${String(assignmentId)} cannot dispatch`, async (t) => {
+    const fixture = await implementationRun(t);
+    fixture.state.onTask = async () => fixture.controller.abort();
+    assert.equal((await fixture.run()).summary.outcome, "cancelled");
+    const saved = await fixture.snapshot();
+    await publish(
+      path.join(fixture.directory, "recovery", `${saved.input_hash}-50.json`),
+      { ...saved, assignmentId },
+    );
+    fixture.dependencies.signal = new AbortController().signal;
+    let pauses = 0;
+    fixture.dependencies.operator.pause = async () => {
+      pauses++;
+      return "q";
+    };
+    const before = fixture.state.submissions.length;
+    assert.equal((await fixture.run()).summary.outcome, "cancelled");
+    assert.equal(pauses, 1);
+    assert.equal(fixture.state.submissions.length, before);
+    assert.equal((await fixture.snapshot()).assignmentId, assignmentId);
+  });
+}
+
+await test("scripted Adapter passes absent resume identity through and verifies Probe before resuming business Handoff", async (t) => {
+  const fixture = await implementationRun(t);
+  fixture.state.onTask = async () => fixture.controller.abort();
+  assert.equal((await fixture.run()).summary.outcome, "cancelled");
+  const saved = await fixture.snapshot();
+  const ref = saved.roles.implement!.sessionid;
+  fixture.dependencies.signal = new AbortController().signal;
+  const before = fixture.state.submissions.length;
+  const commands: string[] = [];
+  fixture.dependencies.terminalPlugin.execute = async (_tab, command) => {
+    commands.push(command);
+    return commands.length === 1 ? undefined : ref;
+  };
+  const submit = fixture.dependencies.terminalPlugin.onInput.bind(
+    fixture.dependencies.terminalPlugin,
+  );
+  fixture.dependencies.terminalPlugin.onInput = async (handle, text, chord) => {
+    await submit(handle, text, chord);
+    if (text === "continue") {
+      assert.equal((await fixture.snapshot()).roles.implement!.sessionid, ref);
+      assert.equal((await fixture.snapshot()).launchPending, undefined);
+      fixture.state.evidence.commits = committed().commits;
+      await publish(saved.invocation!.path, committed());
+    }
+  };
+  const result = await fixture.run();
+  assert.match(result.summary.tickets![0]!.detail, /CI-ready/);
+  assert.deepEqual(commands, [
+    saved.roles.implement!.resume,
+    saved.roles.implement!.resume,
+  ]);
+  const submissions = fixture.state.submissions.slice(before);
+  assert.equal(submissions.length, 2);
+  assert.match(submissions[0]!.text, /^Session Probe/);
+  assert.equal(submissions[1]!.text, "continue");
+  assert.equal(submissions[0]!.tab, submissions[1]!.tab);
+  assert.ok((await fixture.snapshot()).result);
+});
+
+await test("concurrent sibling Issues cannot claim the same live Session handle", async (t) => {
+  const fixture = await parentRun(t, [child(51), child(52)]);
+  const firstMessage = deferred<void>();
+  const shared = {};
+  let starts = 0;
+  let submissions = 0;
+  let closes = 0;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /restart the entire Issue/);
+    return "q";
+  };
+  const result = await executeCli(
+    ["run", "--project", "demo", "--parent", "48"],
+    {
+      ...fixture.dependencies,
+      adapter: {
+        contractVersion: 1,
+        async createPlatformAdapter() {
+          return {
+            ...unusedAdapter(),
+            async startSession() {
+              if (++starts === 2) await firstMessage.promise;
+              return {
+                handle: shared,
+                nativeSessionReference: "shared-native",
+              };
+            },
+            async sendMessage(handle) {
+              assert.equal(handle, shared);
+              submissions++;
+              firstMessage.resolve();
+            },
+            async closeSession() {
+              closes++;
+            },
+          };
+        },
+      },
+    },
+  );
+  assert.equal(result.summary.outcome, "cancelled");
+  assert.equal(starts, 2);
+  assert.equal(submissions, 1);
+  assert.equal(closes, 0);
+  assert.match(
+    await readFile(result.logPath!, "utf8"),
+    /Invalid or duplicate owned Session handle/,
+  );
 });

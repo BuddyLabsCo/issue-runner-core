@@ -111,7 +111,7 @@ await test("independent handles can complete while another handle's command tran
         entered();
         await pending;
       }
-      await target.execute(tab, command);
+      return target.execute(tab, command);
     },
     async closeTab(tab) {
       await routes.get(tab)!.closeTab(tab);

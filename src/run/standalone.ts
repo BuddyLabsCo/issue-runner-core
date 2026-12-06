@@ -254,6 +254,7 @@ async function executeStandalone(
     onPrimaryTab: (open) => {
       handoff.primaryTabOpen = open;
     },
+    read,
     adapter: (tabs ??= executionAdapter({
       adapter: context.adapter,
       progress,

@@ -25,6 +25,35 @@ export function isNativeSessionReference(
   );
 }
 
+export function verifyNativeIdentity(
+  ref: unknown,
+  expected: string | undefined,
+  progress: ImplementationProgress,
+  runId: string,
+): string {
+  if (
+    !isNativeSessionReference(ref, progress, runId) ||
+    (expected !== undefined && expected !== ref)
+  ) {
+    const describe = (value: unknown) =>
+      typeof value === "string"
+        ? JSON.stringify(value).replace(
+            /[\u007f-\u009f\u2028\u2029]/gu,
+            (character) =>
+              "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+          )
+        : value === null ||
+            typeof value === "number" ||
+            typeof value === "boolean"
+          ? String(value)
+          : typeof value;
+    throw new Error(
+      `unable to recover: Invalid native session identity: expected ${expected === undefined ? "actual native ref" : describe(expected)}, observed ${describe(ref)}`,
+    );
+  }
+  return ref;
+}
+
 export function nativeSession(
   profile: AgentConfig,
   sessionid: string,

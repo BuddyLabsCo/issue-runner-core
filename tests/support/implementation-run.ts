@@ -151,7 +151,9 @@ export async function implementationRun(
       const manual = state.manualTabs.find((tab) => tab.handle === handle);
       if (manual) {
         manual.commands.push(command);
-        return;
+        return Object.values((await snapshot()).roles).find(
+          (role) => role.resume === command,
+        )?.sessionid;
       }
       return deps.terminalPlugin.execute.call(this, handle, command);
     },

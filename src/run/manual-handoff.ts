@@ -1,7 +1,18 @@
 import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { NativeConversation } from "../agent/conversation.ts";
+import { probeSession } from "../agent/probe.ts";
+import {
+  boundedOperation,
+  OperatorCancelled,
+  supervisedAuditWrite,
+} from "./operations.ts";
 import {
   isNativeSessionReference,
   nativeSession,
+  verifyNativeIdentity,
 } from "../agent/native-identity.ts";
 import type { ImplementationProgress } from "../recovery.ts";
 import { recoverIssue } from "./execution-recovery.ts";
@@ -71,6 +82,33 @@ export async function reopenPrimaryTab(
     return;
   const saved = progress.roles[role];
   const profile = loaded.config.agents[role];
+  const conversation = new NativeConversation(context.manualAdapter);
+  const audit = (
+    result: string,
+    error: string | null,
+    target = `ticket:${input.number}`,
+  ) => {
+    const write = () =>
+      context.audit.append({
+        timestamp: context.clock.now().toISOString(),
+        runId: context.runId,
+        project: input.summary.project,
+        parentTicket: input.summary.parentTicket,
+        phase: "manual_takeover",
+        operation: "verify_native_identity",
+        target,
+        attempt: 1,
+        result,
+        error,
+      });
+    return context.signal?.aborted
+      ? write().catch((error: unknown) =>
+          context.operator.write(
+            `Manual takeover audit failed: ${String(error)}`,
+          ),
+        )
+      : supervisedAuditWrite(write, context.operator, context.signal);
+  };
   try {
     if (
       !saved ||
@@ -81,17 +119,67 @@ export async function reopenPrimaryTab(
     const expected = nativeSession(profile, saved.sessionid);
     if (saved.resume !== expected.resume)
       throw new Error("Native conversation identity changed");
-    const { nativeSessionReference: identity } = await context.resumeManually({
-      cwd: progress.worktree,
-      label: `issue-${input.number} ${role} (manual)`,
-      command: expected.resume,
-      nativeSessionReference: saved.sessionid,
-    });
-    if (identity !== undefined && identity !== saved.sessionid)
-      throw new Error("Unexpected native conversation identity");
-  } catch (error) {
-    context.operator.write(
-      `Unable to reopen ${role} tab: ${error instanceof Error ? error.message : String(error)}`,
+    let identity: unknown = await conversation.open(
+      {
+        cwd: progress.worktree,
+        label: `issue-${input.number} ${role} (manual)`,
+      },
+      profile,
+      saved.sessionid,
     );
+    if (identity === undefined) {
+      const directory = path.join(loaded.directory, "handoffs");
+      await mkdir(directory, { recursive: true });
+      identity = await boundedOperation(
+        () =>
+          probeSession({
+            conversation,
+            issue: input.number,
+            nextPath: async () => {
+              const file = path.join(
+                directory,
+                `${input.number}-manual-probe-${randomUUID()}.json`,
+              );
+              context.retained?.set(file, undefined);
+              await audit("started", null, file);
+              return file;
+            },
+            submit: (action) => action(),
+            sleep: () => context.clock.sleep(250),
+            rejected: (file, reason) =>
+              context.operator.write(
+                `Invalid manual Probe: ${reason}; retained handoff=${file}`,
+              ),
+          }),
+        "Manual Session Probe",
+      );
+    }
+    verifyNativeIdentity(identity, saved.sessionid, progress, context.runId);
+    await audit("succeeded", null);
+  } catch (error) {
+    conversation.revoke();
+    const reason = error instanceof Error ? error.message : String(error);
+    await audit("failed", reason);
+    context.operator.write(`Unable to reopen ${role} tab: ${reason}`);
+    try {
+      // Never close a handle that did not transfer to this conversation.
+      await boundedOperation(
+        () => conversation.close(),
+        "Rejected manual Session cleanup",
+      );
+    } catch (error) {
+      context.operator.write(
+        `Rejected manual Session retained: ${String(error)}`,
+      );
+      await audit("failed", String(error));
+    }
+    if (!context.signal?.aborted) {
+      const response = await context.operator.pause(
+        "Manual takeover failed. Enter to retain the PR and Worktree without takeover, or q to exit Runner. No Session will be reopened automatically.",
+        context.signal,
+      );
+      if (response === "q" || response === null)
+        throw new OperatorCancelled("operator cancelled");
+    }
   }
 }

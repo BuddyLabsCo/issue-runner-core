@@ -167,6 +167,10 @@ await test("failure to reopen the manual tab does not change the publication out
       throw new Error("terminal unavailable");
     return create(options);
   };
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /Manual takeover failed/);
+    return "";
+  };
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "incomplete");
   assert.ok(

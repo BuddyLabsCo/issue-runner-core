@@ -14,11 +14,8 @@ import type {
   GitWorkspace,
   Ticket,
 } from "./contracts.ts";
-import type {
-  PlatformAdapter,
-  ResumeSessionOptions,
-  OpenedSession,
-} from "../adapter.ts";
+import type { PlatformAdapter } from "../adapter.ts";
+import { ownSessions } from "../agent/conversation.ts";
 import type { AuditLog } from "../audit.ts";
 import type { ImplementationProgress } from "../recovery.ts";
 import {
@@ -57,9 +54,7 @@ export interface RunContext {
   confirmations?: TerminalConfirmations;
   git: GitWorkspace;
   adapter: PlatformAdapter;
-  resumeManually: (
-    options: Omit<ResumeSessionOptions, "signal">,
-  ) => Promise<OpenedSession>;
+  manualAdapter: PlatformAdapter;
   signal?: AbortSignal;
   retained?: Map<string, ImplementationProgress | undefined>;
   reports?: TicketReport[];
@@ -68,7 +63,7 @@ export interface RunContext {
 
 export type RunSetup = Omit<
   RunContext,
-  "scope" | "inputHash" | "resumeManually" | "ownershipId"
+  "scope" | "inputHash" | "manualAdapter" | "ownershipId"
 >;
 
 export interface RunSummary {
@@ -168,7 +163,8 @@ async function executeProject(
     requestSquashMerge: (input) =>
       operator.advance(() => host.requestSquashMerge(input)),
   };
-  const { clock, git, adapter } = context;
+  const { clock, git } = context;
+  const adapter = ownSessions(context.adapter);
   context = {
     ...context,
     signal,
@@ -253,15 +249,7 @@ async function executeProject(
     scope,
     ownershipId: randomUUID(),
     inputHash: runScopeId(scope),
-    resumeManually: (options) =>
-      boundedOperation(
-        () =>
-          adapter.resumeSession({
-            ...options,
-            signal: new AbortController().signal,
-          }),
-        "Resume native conversation",
-      ),
+    manualAdapter: adapter,
   };
   let base: Promise<string> | undefined;
   const fetchBase = () =>

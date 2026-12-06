@@ -6,8 +6,50 @@ import type {
   PlatformAdapter,
   OpenedSession,
   SessionOptions,
+  SessionHandle,
 } from "../adapter.ts";
 import { boundedOperation } from "../run/operations.ts";
+
+// A single registry covers every Issue and manual takeover in the Run.
+export function ownSessions(adapter: PlatformAdapter): PlatformAdapter {
+  const live = new Set<SessionHandle>();
+  const open = (
+    options: SessionOptions,
+    action: () => Promise<OpenedSession>,
+  ) =>
+    boundedOperation(
+      async () => {
+        const session = await action();
+        if (
+          !session ||
+          typeof session.handle !== "object" ||
+          session.handle === null ||
+          live.has(session.handle)
+        )
+          throw new Error("Invalid or duplicate owned Session handle");
+        live.add(session.handle);
+        return session;
+      },
+      "Agent Session launch is uncertain",
+      options.signal,
+    );
+  return {
+    startSession: (options) =>
+      open(options, () => adapter.startSession(options)),
+    resumeSession: (options) =>
+      open(options, () => adapter.resumeSession(options)),
+    sendMessage(handle, message) {
+      if (!live.has(handle)) throw new Error("Unknown owned Session");
+      return adapter.sendMessage(handle, message);
+    },
+    async closeSession(handle) {
+      if (!live.has(handle)) throw new Error("Unknown owned Session");
+      await adapter.closeSession(handle);
+      live.delete(handle);
+    },
+    dispose: () => adapter.dispose(),
+  };
+}
 
 export class NativeConversation {
   private readonly controller = new AbortController();

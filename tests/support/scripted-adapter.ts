@@ -16,7 +16,6 @@ export function adapterModule(plugin: TestTerminal) {
       >();
       const open = async (
         options: import("../../src/adapter.ts").SessionOptions,
-        expected?: string,
       ) => {
         const tab = await plugin.createTab({
           cwd: options.cwd,
@@ -26,10 +25,7 @@ export function adapterModule(plugin: TestTerminal) {
           signal: options.signal,
         });
         sessions.set(tab.handle, tab);
-        const returned = await plugin.execute(tab.handle, options.command);
-        // Invalid null is deliberately preserved for runtime validation tests.
-        // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-        const reference = returned === undefined ? expected : returned;
+        const reference = await plugin.execute(tab.handle, options.command);
         return {
           handle: tab.handle,
           ...(reference === undefined
@@ -39,8 +35,7 @@ export function adapterModule(plugin: TestTerminal) {
       };
       return {
         startSession: (options) => open(options),
-        resumeSession: (options) =>
-          open(options, options.nativeSessionReference),
+        resumeSession: (options) => open(options),
         sendMessage: (handle, message) =>
           sessions.get(handle)!.io.submitText(message.text),
         closeSession: (handle) => plugin.closeTab(handle),

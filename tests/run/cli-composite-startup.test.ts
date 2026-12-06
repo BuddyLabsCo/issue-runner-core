@@ -26,6 +26,7 @@ await test("an interrupted execution resumes its exact opaque native ref before 
   fixture.dependencies.terminalPlugin.execute = async (_tab, command) => {
     assert.equal(command, `any-cli --resume "${native}"`);
     resumes++;
+    return native;
   };
   fixture.dependencies.terminalPlugin.onInput = async (_tab, text) => {
     assert.equal(text, "continue");
@@ -65,6 +66,7 @@ await test("an identity checkpoint can resume before the first business assignme
       command,
       `any-cli --resume "${saved.roles.implement!.sessionid}"`,
     );
+    return saved.roles.implement!.sessionid;
   };
   fixture.state.onTask = async (file) => {
     fixture.state.evidence.commits = committed().commits;

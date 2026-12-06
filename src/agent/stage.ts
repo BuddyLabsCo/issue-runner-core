@@ -12,12 +12,16 @@ import type { Clock, OperatorIO, Ticket } from "../run/contracts.ts";
 import { OperatorCancelled, TicketSkipped } from "../run/operations.ts";
 import type { PlatformAdapter } from "../adapter.ts";
 import { NativeConversation } from "./conversation.ts";
-import { object, readHandoff } from "./handoff.ts";
-import { isNativeSessionReference, nativeSession } from "./native-identity.ts";
+import { readHandoff } from "./handoff.ts";
+import { probeReference, probeSession } from "./probe.ts";
+import type { ReadOperation } from "../run/discovery.ts";
+import {
+  isNativeSessionReference,
+  nativeSession,
+  verifyNativeIdentity,
+} from "./native-identity.ts";
 import { renderPrompt } from "../prompts/load.ts";
 import {
-  probeInstructions,
-  probeCorrectionInstructions,
   handoffCorrectionInstructions,
   resumeInstructions,
 } from "../prompts/session.ts";
@@ -32,6 +36,7 @@ export interface IssueStageContext {
   closeTab: (close: () => Promise<void>) => Promise<void>;
   onPrimaryTab?: (open: boolean) => void;
   adapter: PlatformAdapter;
+  read: ReadOperation;
   submitText?: (action: () => Promise<void>) => Promise<void>;
   clock: Clock;
   operator: OperatorIO;
@@ -127,15 +132,17 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
   try {
     let opened = false;
     let expected = sessionid();
-    const saveIdentity = (ref: unknown) => {
-      if (
-        !isNativeSessionReference(ref, progress, input.runId) ||
-        (expected !== undefined && ref !== expected)
-      )
-        throw new Error(
-          "unable to recover: Invalid native session identity: expected the actual native ref and exact resume identity",
-        );
-      const identity = nativeSession(profile, ref);
+    const saveIdentity = async (ref: unknown) => {
+      const verified = await input.read(
+        "verify_native_identity",
+        `ticket:${progress.ticket}:${purpose}`,
+        () =>
+          Promise.resolve(
+            verifyNativeIdentity(ref, expected, progress, input.runId),
+          ),
+        { retry: "never" },
+      );
+      const identity = nativeSession(profile, verified);
       if (repairRole) {
         stage.sessionid = identity.sessionid;
         stage.resume = identity.resume;
@@ -177,73 +184,43 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         throw new Error(`unable to recover: ${reason}`, { cause: error });
       }
       if (identity !== undefined) {
-        saveIdentity(identity);
+        await saveIdentity(identity);
         await persist();
         return;
       }
       if (primaryExecution && !stage.invocation) progress.phase = "probing";
       // A resumed Session must also prove its identity when the Adapter cannot.
-      if (stage.probe) stage.superseded.push(stage.probe.path);
-      stage.probe = { path: assignment(`${purpose}-probe`) };
-      await persist();
-      const prompt = (error?: string) =>
-        renderPrompt(probeInstructions, {
-          correction: error
-            ? renderPrompt(probeCorrectionInstructions, { reason: error })
-            : "",
-          issue: String(progress.ticket),
-          temporary: JSON.stringify(`${stage.probe!.path}.tmp`),
-          path: JSON.stringify(stage.probe!.path),
-        });
-      const probeId = randomUUID();
-      const submit = (text: string) => {
-        const action = () => conversation.submit(text, probeId);
-        return input.submitText ? input.submitText(action) : action();
-      };
-      await submit(prompt());
-      for (;;) {
-        conversation.check();
-        const observed = await readHandoff(stage.probe.path);
-        if (observed !== undefined) {
-          let probe: Record<string, unknown>;
-          try {
-            probe = object(JSON.parse(observed.text) as unknown);
-            if (Object.keys(probe).join(",") !== "sessionid")
-              throw new Error("Probe requires actual native identity only");
-          } catch (error) {
-            const reason =
-              error instanceof Error ? error.message : String(error);
-            operator.write(
-              `Invalid Probe: ${reason}; rejected handoff=${stage.probe.path}`,
-            );
-            stage.superseded.push(stage.probe.path);
-            stage.probe = { path: assignment(`${purpose}-probe`) };
-            await persist();
-            await submit(prompt(reason));
-            continue;
-          }
-          saveIdentity(probe.sessionid);
+      const ref = await probeSession({
+        conversation,
+        issue: progress.ticket,
+        nextPath: async () => {
+          if (stage.probe) stage.superseded.push(stage.probe.path);
+          stage.probe = { path: assignment(`${purpose}-probe`) };
           await persist();
-          return;
-        }
-        await sleep(250);
-      }
+          return stage.probe.path;
+        },
+        submit: (action) =>
+          input.submitText ? input.submitText(action) : action(),
+        sleep: () => sleep(250),
+        rejected: (path, reason) =>
+          operator.write(`Invalid Probe: ${reason}; rejected handoff=${path}`),
+      });
+      await saveIdentity(ref);
+      await persist();
     };
     // Reconcile an already published Probe before opening another Session.
     if (!expected && stage.probe) {
       const observed = await readHandoff(stage.probe.path);
       if (observed) {
-        let probe: Record<string, unknown>;
+        let ref: unknown;
         try {
-          probe = object(JSON.parse(observed.text) as unknown);
-          if (Object.keys(probe).join(",") !== "sessionid")
-            throw new Error("Probe requires actual native identity only");
+          ref = probeReference(observed.text);
         } catch (error) {
           throw new Error("unable to recover: invalid native Probe", {
             cause: error,
           });
         }
-        saveIdentity(probe.sessionid);
+        await saveIdentity(ref);
         expected = sessionid();
         await persist();
       }

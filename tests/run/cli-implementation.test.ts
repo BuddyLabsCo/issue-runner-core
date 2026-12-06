@@ -112,6 +112,11 @@ await test("one standalone implementation persists verified completion before cl
           assert.equal(chord, "Enter");
           return;
         }
+        if (text === 'any-cli --resume "native/$&/$`/$\'/session"') {
+          assert.equal(chord, "Enter");
+          effects.push("manual resume");
+          return;
+        }
         assert.equal(chord, "Shift+Enter");
         const assignment = promptAssignment(text) as Record<string, unknown>;
         if (!effects.includes("probe")) {
@@ -177,6 +182,7 @@ await test("one standalone implementation persists verified completion before cl
     "verify",
     "close",
   ]);
+  assert.ok(effects.includes("manual resume"));
   assert.ok(await readFile(handoff, "utf8"));
   assert.equal(
     deps.messages.some((message) => message.includes("sessionid=pending")),

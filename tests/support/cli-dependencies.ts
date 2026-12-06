@@ -486,6 +486,11 @@ export function createTestTerminal() {
     },
     async execute(handle: TabHandle, command: string): Promise<string | void> {
       await this.onInput(handle, command, "Enter");
+      // These scripted native commands identify the conversation they opened.
+      return (
+        /(?:--resume|resume) "([^"]*)"/u.exec(command)?.[1] ??
+        /^(?:ci-cli|repair) ((?:ci|conflict)-session-\d+)$/u.exec(command)?.[1]
+      );
     },
     async closeTab(_handle: TabHandle) {
       void _handle;

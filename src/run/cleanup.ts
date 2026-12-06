@@ -8,7 +8,6 @@ import type {
   SessionOptions,
   OpenedSession,
 } from "../adapter.ts";
-import { boundedOperation } from "./operations.ts";
 import type { GitWorkspace } from "./contracts.ts";
 import type { ReadOperation } from "./discovery.ts";
 import { publishedHead, verifiedPublication } from "./publication-evidence.ts";
@@ -30,18 +29,7 @@ export function executionAdapter(input: {
       "open_session",
       options.label,
       async () => {
-        const session = await boundedOperation(
-          action,
-          "Agent Session launch is uncertain",
-          options.signal,
-        );
-        if (
-          !session ||
-          typeof session.handle !== "object" ||
-          session.handle === null ||
-          owned.has(session.handle)
-        )
-          throw new Error("Invalid or duplicate owned Session handle");
+        const session = await action();
         owned.add(session.handle);
         return session;
       },
@@ -52,7 +40,10 @@ export function executionAdapter(input: {
       launch(options, () => platform.startSession(options)),
     resumeSession: (options) =>
       launch(options, () => platform.resumeSession(options)),
-    sendMessage: (handle, message) => platform.sendMessage(handle, message),
+    sendMessage(handle, message) {
+      if (!owned.has(handle)) throw new Error("Unknown owned Session");
+      return platform.sendMessage(handle, message);
+    },
     async closeSession(handle) {
       if (!owned.has(handle)) throw new Error("Unknown owned Session");
       await platform.closeSession(handle);

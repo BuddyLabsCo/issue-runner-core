@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
   committed,
@@ -46,7 +47,10 @@ await test("base startup checkpoints an Adapter reference without a Probe", asyn
 
 await test("base startup without an execute reference still uses a Probe", async (t) => {
   const fixture = await implementationRun(t);
-  fixture.dependencies.terminalPlugin.execute = async () => undefined;
+  fixture.dependencies.terminalPlugin.execute = async (_tab, command) =>
+    command === validConfig.agents.implement.start
+      ? undefined
+      : "probe-derived";
   fixture.state.onProbe = async (assignment) => {
     await publish(String(assignment.path), { sessionid: "probe-derived" });
   };
@@ -144,6 +148,11 @@ await test("resume rejects a mismatched execute reference before submitting work
   assert.equal(result.summary.outcome, "cancelled");
   assert.ok(fixture.dependencies.messages.includes("unable to recover"));
   assert.deepEqual(commands, [`any-cli --resume "${reference}"`]);
+  const audit = await readFile(result.logPath!, "utf8");
+  assert.match(
+    audit,
+    /expected \\"native\/resume\/reference\\".*observed \\"different-native\\"/,
+  );
   assert.equal(dispatched, 0);
   assert.equal(fixture.state.probeCount, 0);
   assert.equal(
