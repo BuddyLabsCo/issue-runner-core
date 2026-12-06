@@ -172,3 +172,34 @@ await test("standalone documentation checkpoints are owned by their Run scope", 
   assert.equal(fixture.state.taskCount, 1);
   assert.equal(await readFile(file, "utf8"), text);
 });
+
+await test("a reserved checkpoint with native launch evidence cannot dispatch again", async (t) => {
+  const fixture = await implementationRun(t);
+  fixture.state.onProbe = async () => fixture.controller.abort();
+  assert.equal((await fixture.run()).summary.outcome, "cancelled");
+  const saved = await fixture.snapshot();
+  assert.equal(saved.phase, "probing");
+  const file = path.join(
+    fixture.directory,
+    "recovery",
+    `${saved.input_hash}-50.json`,
+  );
+  await publish(file, { ...saved, phase: "reserved" });
+  const text = await readFile(file, "utf8");
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /restart the entire Issue #50/u);
+    return "q";
+  };
+  const before = fixture.state.submissions.length;
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "cancelled");
+  assert.equal(fixture.state.submissions.length, before);
+  assert.equal(fixture.state.taskCount, 0);
+  assert.equal(await readFile(file, "utf8"), text);
+  assert.equal(
+    fixture.state.events.filter((event) => event === "reserve").length,
+    1,
+  );
+  await access(saved.worktree);
+});

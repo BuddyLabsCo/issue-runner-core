@@ -168,14 +168,17 @@ Auto-merge defaults on. `--no-auto-merge` applies to numbered Issues and standal
 
 Runner saves progress to the Project's `recovery/` directory. After an interruption, rerun the same command to continue from the last checkpoint.
 
-A checkpoint is reused only when its format and Run scope still match:
+Runner gives each invocation a new Run ID. Matching version 2 checkpoints retain the original execution and resource ownership.
+
+Runner matches checkpoints by version and Run scope:
 
 - Project directory, repository, checkout, and effective target branch
 - Selected Issue or Parent/Batch identity, including the configured Issue list
 - Review settings for Issue and Parent Runs
-- Agent `agent` value and exact `resume` command for any conversation still in progress
 
-If any of these differ, Runner reports `unable to recover`. An affected Issue or documentation Run asks whether to restart from scratch; a failed Batch checkpoint ends the Run. Retained Worktrees and Handoffs are left on disk.
+A different checkpoint version or Run scope starts fresh without adopting old progress. Runner preserves the previous checkpoints, branches, Worktrees and Handoffs.
+
+For a matching checkpoint, Runner also requires the recorded Agent `agent` value and exact `resume` command for conversations still in progress. Invalid or incompatible checkpoints in the current recovery namespace report `unable to recover`. Runner asks whether to restart the affected Issue or documentation occurrence; an invalid Batch checkpoint ends the Run.
 
 ## Known issues
 

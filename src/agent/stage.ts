@@ -17,8 +17,8 @@ import {
 } from "../run/operations.ts";
 import type { TerminalPlugin, EnhancementModule } from "../terminal.ts";
 import { NativeConversations, type ConversationTab } from "./conversation.ts";
-import { nonempty, object, readHandoff } from "./handoff.ts";
-import { nativeSession } from "./native-identity.ts";
+import { object, readHandoff } from "./handoff.ts";
+import { isNativeSessionReference, nativeSession } from "./native-identity.ts";
 import { renderPrompt } from "../prompts/load.ts";
 import {
   probeInstructions,
@@ -147,14 +147,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       let tab: ConversationTab | undefined;
       const saveIdentity = (ref: unknown, expected?: string) => {
         if (
-          !nonempty(ref) ||
-          [
-            input.runId,
-            progress.execution_id,
-            progress.ownership_id,
-            "latest",
-            "last",
-          ].includes(ref) ||
+          !isNativeSessionReference(ref, progress, input.runId) ||
           (expected !== undefined && ref !== expected)
         )
           throw new Error(

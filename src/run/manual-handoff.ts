@@ -1,5 +1,8 @@
 import { existsSync } from "node:fs";
-import { nativeSession } from "../agent/native-identity.ts";
+import {
+  isNativeSessionReference,
+  nativeSession,
+} from "../agent/native-identity.ts";
 import type { ImplementationProgress } from "../recovery.ts";
 import { recoverIssue } from "./execution-recovery.ts";
 import { reportTicket, type TicketReport } from "./report.ts";
@@ -72,15 +75,7 @@ export async function reopenPrimaryTab(
     if (
       !saved ||
       !profile ||
-      typeof saved.sessionid !== "string" ||
-      !saved.sessionid.trim() ||
-      [
-        context.runId,
-        progress.execution_id,
-        progress.ownership_id,
-        "latest",
-        "last",
-      ].includes(saved.sessionid)
+      !isNativeSessionReference(saved.sessionid, progress, context.runId)
     )
       throw new Error("Missing native conversation identity");
     const expected = nativeSession(profile, saved.sessionid);

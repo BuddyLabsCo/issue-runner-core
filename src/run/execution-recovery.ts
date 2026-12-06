@@ -201,7 +201,8 @@ export async function restoreExecution(input: {
           "implementing",
           "documenting",
           "worktree_created",
-          ...(documentation ? ["reserved", "probing"] : []),
+          "reserved",
+          ...(documentation ? ["probing"] : []),
         ].includes(String(saved.phase)) &&
           saved.result === undefined) ||
         ![
@@ -210,7 +211,8 @@ export async function restoreExecution(input: {
           "documenting",
           "documentation_completed",
           "worktree_created",
-          ...(documentation ? ["reserved", "probing"] : []),
+          "reserved",
+          ...(documentation ? ["probing"] : []),
           "reviewing",
           "review_completed",
           "fixing_review",
@@ -227,11 +229,11 @@ export async function restoreExecution(input: {
         );
       const roles = object(saved.roles);
       const implement = object(roles[purpose] ?? {});
+      const reserved = saved.phase === "reserved";
       const early =
+        reserved ||
         (documentation &&
-          ["reserved", "worktree_created", "probing"].includes(
-            String(saved.phase),
-          )) ||
+          ["worktree_created", "probing"].includes(String(saved.phase))) ||
         (saved.phase === "worktree_created" && nonempty(implement.sessionid));
       const invocation = object(saved.invocation ?? {});
       if (
@@ -246,6 +248,30 @@ export async function restoreExecution(input: {
       )
         throw new Error(
           "unable to recover: missing native implementation context",
+        );
+      if (
+        reserved &&
+        (Object.keys(roles).length > 0 ||
+          (saved.superseded as unknown[]).length > 0 ||
+          [
+            "probe",
+            "invocation",
+            "pendingPrompt",
+            "sessionid",
+            "agent",
+            "resume",
+            "result",
+            "pr_title",
+            "pr_body",
+            "publication",
+            "reviews",
+            "noChange",
+            "noChangeClosure",
+            "cleanup",
+          ].some((key) => saved[key] !== undefined))
+      )
+        throw new Error(
+          "unable to recover: reserved checkpoint contains Agent or delivery progress",
         );
       const restored = saved as unknown as ImplementationProgress;
       await validateNativeSessions(restored, loaded);

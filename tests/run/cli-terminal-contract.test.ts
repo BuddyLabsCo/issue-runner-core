@@ -2,6 +2,7 @@
 import {
   implementationCommand,
   implementationRun,
+  onlyRunId,
 } from "../support/implementation-run.ts";
 import assert from "node:assert/strict";
 import { readdir, writeFile } from "node:fs/promises";
@@ -302,6 +303,7 @@ for (const identity of [
   "  ",
   "latest",
   "last",
+  "live_run_id",
   "ownership_id",
   "execution_id",
   null,
@@ -324,9 +326,11 @@ for (const identity of [
               },
               async waitUntilReady() {
                 return (
-                  identity === "ownership_id" || identity === "execution_id"
-                    ? (await fixture.snapshot())[identity]
-                    : identity
+                  identity === "live_run_id"
+                    ? await onlyRunId(fixture.directory)
+                    : identity === "ownership_id" || identity === "execution_id"
+                      ? (await fixture.snapshot())[identity]
+                      : identity
                 ) as string;
               },
               onAssignment() {
