@@ -206,6 +206,7 @@ export async function repairPullRequest(
         `${name} repair failed after two attempts. Resolve ${kind === "ci" ? "checks" : "the conflict"}, then retry.`,
         input.signal,
         true,
+        { operation: `${kind}_repair` },
       );
       budget.retryAuthorized = true;
       if (kind === "ci")

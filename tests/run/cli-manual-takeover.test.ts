@@ -74,7 +74,7 @@ for (const scenario of [
         return "q";
       }
       assert.match(message, /Manual takeover failed/);
-      return scenario === "unsupported-response" && pauses === 1 ? "s" : "";
+      return scenario === "unsupported-response" && pauses === 1 ? "s" : "c";
     };
     const result = await executeCli(implementationCommand, {
       ...fixture.dependencies,

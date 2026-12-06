@@ -9,6 +9,7 @@ import {
   type MaintenanceProgress,
 } from "../recovery.ts";
 import { runStandalone } from "./standalone.ts";
+import { issuePauseContext } from "./pause-context.ts";
 import {
   OperationStopped,
   pauseForOperator,
@@ -32,11 +33,29 @@ export async function runDocumentation(
   },
 ): Promise<RunSummary> {
   const { loaded, tracker, summary } = input;
+  let issueNumber: number | undefined;
+  const pauseContext = () =>
+    issuePauseContext(
+      issueNumber!,
+      input.context.retained?.get(
+        path.join(
+          loaded.directory,
+          "recovery",
+          `${input.context.inputHash}-document-${issueNumber}.json`,
+        ),
+      ),
+    );
   const context = {
     ...input.context,
     operator: scopeOperator(
       input.context.operator,
       "the current Documentation Maintenance occurrence",
+      undefined,
+      () =>
+        issueNumber === undefined
+          ? { kind: "run" }
+          : { kind: "issue", issue: pauseContext().issue },
+      () => (issueNumber === undefined ? {} : pauseContext().references),
     ),
   };
   const read: typeof input.read = (operation, target, action, settings) =>
@@ -120,6 +139,7 @@ export async function runDocumentation(
       )
         maintenance = saved as unknown as MaintenanceProgress;
     }
+    issueNumber = maintenance.ticket;
     context.ownershipId = maintenance.ownership_id;
     if (maintenance.ticket === undefined) {
       const label = loaded.config.maintenanceTicket.label;
@@ -141,6 +161,7 @@ export async function runDocumentation(
               "Maintenance Ticket creation outcome is uncertain. Inspect remote state before authorizing another creation; unrelated old occurrences are never adopted.",
               context.signal,
               true,
+              { operation: "create_maintenance_ticket" },
             );
           maintenance.creationAttempted = true;
           await persist();
@@ -164,7 +185,7 @@ export async function runDocumentation(
             throw new Error(
               "Created Maintenance Ticket is not standalone and labelled",
             );
-          maintenance.ticket = ticket.number;
+          issueNumber = maintenance.ticket = ticket.number;
           maintenance.phase = "ticket_created";
           await persist();
         },

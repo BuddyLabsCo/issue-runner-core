@@ -103,6 +103,9 @@ export async function restartUnrecoverable(
     const response = await operator.pause(
       `Enter to restart the entire ${scope}, or q to exit Runner.`,
       signal,
+      scope.startsWith("Issue #") ? "" : undefined,
+      false,
+      { action: "restart", operation: "restart_unrecoverable" },
     );
     signal?.throwIfAborted();
     if (response === "q" || response === null)

@@ -36,6 +36,7 @@ await test("Core output redraws the active task and pending count without replac
     serializeOperator(operator, terminal.run, terminal.run.signal, queue),
     "Issue #351",
     () => `Issue #351 ${stage}`,
+    () => ({ kind: "issue", issue: { issueNumber: 351 } }),
   );
   const first = assert.rejects(
     pauseForOperator(scoped, "Git unavailable.", terminal.run.signal, true),

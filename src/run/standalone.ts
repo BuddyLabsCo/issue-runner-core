@@ -29,14 +29,10 @@ import type { TicketReport } from "./report.ts";
 import { runWithManualHandoff, type ManualHandoff } from "./manual-handoff.ts";
 import { hasOpenBlocker, readChildren } from "./discovery.ts";
 import { startIssue } from "./issue-start.ts";
+import { scopeIssue } from "./pause-context.ts";
 import { completeNoChange } from "./no-change.ts";
 import type { ReadOperation } from "./discovery.ts";
-import {
-  OperationStopped,
-  OperatorCancelled,
-  RunFault,
-  scopeOperator,
-} from "./operations.ts";
+import { OperationStopped, OperatorCancelled, RunFault } from "./operations.ts";
 
 export async function runStandalone(input: {
   number: number;
@@ -56,7 +52,11 @@ export async function runStandalone(input: {
     complete: () => Promise<RunSummary>,
   ) => void;
 }): Promise<RunSummary> {
-  return runWithManualHandoff(input, executeStandalone);
+  try {
+    return await runWithManualHandoff(scopeIssue(input), executeStandalone);
+  } finally {
+    input.context.confirmations?.invalidateIssue(input.number);
+  }
 }
 
 async function executeStandalone(
@@ -68,15 +68,7 @@ async function executeStandalone(
   const { number, loaded, tracker, summary } = input;
   const purpose = input.documentation ? "documentation" : "implement";
   let execution: ImplementationProgress | undefined;
-  const context = {
-    ...input.context,
-    operator: scopeOperator(
-      input.context.operator,
-      input.documentation ? undefined : `Issue #${number}`,
-      () =>
-        `Issue #${number} ${execution?.phase ?? purpose}${execution?.publication ? ` publication ${execution.publication.phase}` : ""}`,
-    ),
-  };
+  const context = input.context;
   const read = recoveringRead({
     read: input.read,
     current: () => execution,

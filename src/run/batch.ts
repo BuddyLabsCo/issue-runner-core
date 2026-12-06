@@ -67,6 +67,8 @@ export async function runBatch(
         outcome: "failed",
         failure: `Issue #${number}: ${error instanceof Error ? error.message : String(error)}`,
       };
+    } finally {
+      context.confirmations?.invalidateIssue(number);
     }
   };
   const attempts = selection.batch.map((number) =>

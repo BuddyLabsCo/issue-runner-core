@@ -230,6 +230,8 @@ export async function publishImplementation(
           context.operator,
           "Pull Request creation outcome is uncertain and no exact match exists. Confirm remote state before retrying creation.",
           context.signal,
+          false,
+          { operation: "publish_pull_request" },
         );
         await verify();
         const delayed = matchPublication(
@@ -393,6 +395,8 @@ export async function publishImplementation(
           ? `GitHub Actions rerun ${rerun.runId} timed out waiting for required checks.`
           : "Required checks timed out.",
         context.signal,
+        false,
+        { operation: "observe_required_checks" },
       );
       publication.checksStartedAt = context.clock.now().getTime();
       publication.checksDeadline = checksDeadline();

@@ -120,6 +120,8 @@ export async function integrateImplementation(input: {
         context.operator,
         "Mergeability observation timed out.",
         context.signal,
+        false,
+        { operation: "observe_mergeability" },
       );
       delete publication.mergeDeadline;
       delete publication.mergeStartedAt;
@@ -175,6 +177,8 @@ export async function integrateImplementation(input: {
         context.operator,
         state.mergeFailure,
         context.signal,
+        false,
+        { operation: "request_squash_merge" },
       );
       if (publication.phase === "merge_requested") {
         publication.phase = "pending_merge";
@@ -316,6 +320,8 @@ export async function integrateImplementation(input: {
         context.operator,
         "Merge confirmation timed out.",
         context.signal,
+        false,
+        { operation: "observe_merge_confirmation" },
       );
       publication.phase = "pending_merge";
       delete publication.mergeDeadline;

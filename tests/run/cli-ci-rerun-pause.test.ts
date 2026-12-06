@@ -1,3 +1,4 @@
+import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -140,8 +141,23 @@ for (const { name, reason, requests, ready, script } of rerunScenarios) {
       scenario.post?.(reruns);
     };
     let pauses = 0;
+    let control!: TerminalConfirmations;
+    Object.assign(fixture.dependencies, {
+      onPauseControl(value: TerminalConfirmations) {
+        control = value;
+      },
+    });
     fixture.dependencies.operator.pause = async (message) => {
       assert.match(message, reason);
+      const [pause] = control.pauses;
+      assert.equal(pause!.scope.kind, "issue");
+      if (pause!.scope.kind === "issue") {
+        assert.equal(pause!.scope.issue.issueNumber, 50);
+        assert.ok(pause!.scope.issue.executionId);
+      }
+      assert.equal(pause!.pullRequest?.number, 81);
+      assert.ok(pause!.handoffPath);
+      assert.ok(pause!.logPath);
       pauses++;
       assert.equal(pauses, 1);
       scenario.resume?.();

@@ -54,7 +54,9 @@ export async function recheckNoChangeCI(
   const { progress, operator, signal } = stage;
   const { repository, ticket } = progress;
   const pause = async (reason: string) => {
-    await pauseForOperator(operator, reason, signal, true);
+    await pauseForOperator(operator, reason, signal, true, {
+      operation: "rerun_failed_actions_jobs",
+    });
     return "refresh" as const;
   };
   const saved = repair.actionsRerun;

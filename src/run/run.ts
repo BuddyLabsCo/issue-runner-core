@@ -5,7 +5,7 @@ import {
   type RetainedEvidence,
 } from "./report.ts";
 import type { LoadedProject } from "../config.ts";
-import { TerminalConfirmations } from "./confirmations.ts";
+import type { TerminalConfirmations } from "./confirmations.ts";
 import type {
   Tracker,
   CodeHost,
@@ -21,7 +21,6 @@ import type { ImplementationProgress } from "../recovery.ts";
 import {
   cancellableSleep,
   externalRead,
-  serializeOperator,
   TicketSkipped,
   OperatorCancelled,
 } from "./operations.ts";
@@ -63,7 +62,7 @@ export interface RunContext {
 export type RunSetup = Omit<
   RunContext,
   "scope" | "inputHash" | "manualAdapter" | "ownershipId"
->;
+> & { controller: AbortController };
 
 export interface RunSummary {
   runId?: RunId;
@@ -115,7 +114,8 @@ export async function runProject(
     ));
   } catch (error) {
     summary.outcome =
-      error instanceof OperatorCancelled || context.signal?.aborted
+      error instanceof OperatorCancelled ||
+      (context.signal?.aborted && !context.controller.signal.aborted)
         ? "cancelled"
         : "failed";
     const reason = error instanceof Error ? error.message : String(error);
@@ -134,17 +134,35 @@ async function executeProject(
   context: RunSetup,
   summary: RunSummary,
 ): Promise<RunSummary> {
-  const controller = new AbortController();
-  const signal = context.signal
-    ? AbortSignal.any([context.signal, controller.signal])
-    : controller.signal;
-  const confirmations = new TerminalConfirmations(context.operator, signal);
-  const operator = serializeOperator(
-    context.operator,
-    controller,
-    signal,
-    confirmations,
-  );
+  const { controller, operator } = context;
+  const signal = context.signal ?? controller.signal;
+  const advance = <T>(action: () => Promise<T>) => operator.advance!(action);
+  const issueAdvance = <T>(issueNumber: number, action: () => Promise<T>) =>
+    operator.advance!(action, { kind: "issue", issue: { issueNumber } });
+  // These writes can occur after an awaited eligibility read inside an operation.
+  const tracking = tracker;
+  tracker = {
+    createLabel: (...args) => advance(() => tracking.createLabel(...args)),
+    listLabelsPage: (...args) => tracking.listLabelsPage(...args),
+    createMaintenanceTicket: (...args) =>
+      advance(() => tracking.createMaintenanceTicket(...args)),
+    closeTicket: (repository, number) =>
+      issueAdvance(number, () => tracking.closeTicket(repository, number)),
+    commentTicket: (repository, number, body) =>
+      issueAdvance(number, () =>
+        tracking.commentTicket(repository, number, body),
+      ),
+    getTicket: (...args) => tracking.getTicket(...args),
+    listBlockersPage: (...args) => tracking.listBlockersPage(...args),
+    readIssueStart: (...args) => tracking.readIssueStart(...args),
+    readViewer: (...args) => tracking.readViewer(...args),
+    reserveIssue: (...args) => tracking.reserveIssue(...args),
+    getParent: (...args) => tracking.getParent(...args),
+    readParentCompletion: (...args) => tracking.readParentCompletion(...args),
+    closeParent: (...args) => advance(() => tracking.closeParent(...args)),
+    discoverParent: (...args) => tracking.discoverParent(...args),
+    listChildrenPage: (...args) => tracking.listChildrenPage(...args),
+  };
   const host = codeHost;
   codeHost = {
     resolveTargetBranch: (repository) => host.resolveTargetBranch(repository),
@@ -156,11 +174,10 @@ async function executeProject(
       host.observePullRequest(input, signal),
     observeActionsRun: (input) => host.observeActionsRun(input),
     rerunFailedJobs: (input) => host.rerunFailedJobs(input),
-    createPullRequest: (input) =>
-      operator.advance(() => host.createPullRequest(input)),
+    createPullRequest: (input) => advance(() => host.createPullRequest(input)),
     observeDelivery: (input, signal) => host.observeDelivery(input, signal),
     requestSquashMerge: (input) =>
-      operator.advance(() => host.requestSquashMerge(input)),
+      advance(() => host.requestSquashMerge(input)),
   };
   const { clock, git } = context;
   const adapter = ownSessions(context.adapter);
@@ -168,41 +185,37 @@ async function executeProject(
     ...context,
     signal,
     operator,
-    advance: (action) => operator.advance(action),
-    confirmations,
+    advance: (action) => advance(action),
     clock: {
       now: () => clock.now(),
       sleep: (ms, waitSignal = signal) =>
         cancellableSleep(clock, ms, waitSignal),
     },
     git: {
-      cleanupWorktree: (input) =>
-        operator.advance(() => git.cleanupWorktree(input)),
+      cleanupWorktree: (input) => git.cleanupWorktree(input),
       push: (worktree, branch, headSha) =>
-        operator.advance(() => git.push(worktree, branch, headSha)),
+        advance(() => git.push(worktree, branch, headSha)),
       fetchTargetBranch: (checkout, branch) =>
         git.fetchTargetBranch(checkout, branch),
       inspect: (input) => git.inspect(input),
-      createWorktree: (input) =>
-        operator.advance(() => git.createWorktree(input)),
+      createWorktree: (input) => advance(() => git.createWorktree(input)),
       withAgentEnvironment: (directory, action) =>
-        operator.advance(() => git.withAgentEnvironment(directory, action)),
+        advance(() => git.withAgentEnvironment(directory, action)),
     },
     adapter: {
       startSession: (options) =>
-        operator.advance(() => {
+        advance(() => {
           options.signal.throwIfAborted();
           return adapter.startSession(options);
         }),
       resumeSession: (options) =>
-        operator.advance(() => {
+        advance(() => {
           options.signal.throwIfAborted();
           return adapter.resumeSession(options);
         }),
       sendMessage: (handle, message) =>
-        operator.advance(() => adapter.sendMessage(handle, message)),
-      closeSession: (handle) =>
-        operator.advance(() => adapter.closeSession(handle, signal)),
+        advance(() => adapter.sendMessage(handle, message)),
+      closeSession: (handle) => adapter.closeSession(handle, signal),
       dispose: () => adapter.dispose(),
     },
   };
@@ -210,7 +223,16 @@ async function executeProject(
     externalRead({
       ...context,
       ...settings,
-      action: () => operator.advance(action),
+      action: () => {
+        // Persistence, accepting an observed Handoff and owned cleanup are not new dispatch.
+        if (
+          /^(?:save_.*_checkpoint|complete_batch_checkpoint|cleanup_.*|close_.*_tab|inspect_(?:implementation|review|review_fix|accumulated_fixes|no_change_review|no_change_fix|ci_repair|conflict_repair)|verify_native_identity)$/.test(
+            operation,
+          )
+        )
+          return action();
+        return (settings?.operator ?? operator).advance!(action);
+      },
       retryPolicy: loaded.config,
       event: (attempt) => ({
         timestamp: context.clock.now().toISOString(),
@@ -225,7 +247,7 @@ async function executeProject(
     });
   const shared = <T>(operation: Promise<T>): Promise<T> =>
     operation.catch((error: unknown) => {
-      controller.abort(error);
+      if (!signal.aborted) controller.abort(error);
       throw error;
     });
   const cached = cachedViewer(() =>
