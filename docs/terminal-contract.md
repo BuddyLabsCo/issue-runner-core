@@ -247,13 +247,13 @@ export interface PauseDetails {
 
 ```typescript
 export type CoreNotification =
-  // Emit when a Pause becomes active.
+  // New Pause (active or queued), not promotion.
   | {
       type: "pause";
       runId: RunId;
       pause: PauseDetails;
     }
-  // Each delivery Batch and Documentation Maintenance occurrence.
+  // Successful delivery Batch or Documentation Maintenance, separately.
   | {
       type: "process";
       runId: RunId;
@@ -261,17 +261,25 @@ export type CoreNotification =
       message: string; // E.g. "Batch 1 completed" or "Documentation Maintenance completed".
       completedIssues: readonly number[]; // Completed Issue numbers in this Batch.
     }
+  // Orderly Run conclusion, including --no-auto-merge; not failure or cancellation.
   | {
       type: "process";
       runId: RunId;
       event: "run_completed";
       message: string; // "Run completed".
+    }
+  // Failed Run or best-effort abnormal exit.
+  | {
+      type: "error";
+      runId: RunId;
+      error: ErrorDetail;
+      logPath?: string;
     };
 ```
 
 - Adapter decides when to wake the Supervisor. The Supervisor queries full progress and final results through MCP.
-- Initiate asynchronous deliveries in emission order. Report delivery failures separately.
-- CLI displays actionable errors, Pause prompts, and control results. Terminal progress and result output are refined in #477.
+- RunStatus is updated before notification but may be unavailable after an abnormal exit.
+- Core invokes callbacks in order without awaiting delivery. Return promptly; Core does not retry failures or guarantee delivery at exit.
 
 ## Configuration
 
@@ -502,7 +510,7 @@ sequenceDiagram
     participant Supervisor
     participant MCP
     participant CLI
-    Core->>Core: Activate Pause and allowed actions
+    Core->>Core: Publish new Pause and allowed actions
     opt Notification capability available
         Core->>Adapter: onCoreNotification(pause)
         opt Adapter chooses to wake
@@ -539,8 +547,8 @@ sequenceDiagram
     end
     Note over Core,Adapter: Run work ends
     Core->>Core: Finish Session cleanup and publish final snapshot
-    opt Notification capability available
-        Core->>Adapter: onCoreNotification(process: run_completed)
+    opt Notification capability available and Run not cancelled
+        Core->>Adapter: onCoreNotification(run_completed or error)
     end
     opt No exit requested
         Core->>Core: Display Press any key to exit
