@@ -169,9 +169,8 @@ export interface PlatformAdapter {
   startSession(options: SessionOptions): Promise<OpenedSession>;
   // Restore the exact conversation; resolve when ready for input.
   resumeSession(options: ResumeSessionOptions): Promise<OpenedSession>;
-  // Core may submit without a prior input_ready event.
-  // Resolve on acknowledged submission.
-  // Throw on uncertain delivery; do not resend.
+  // Accept submissions independently of input_ready.
+  // Resolve on acknowledged submission; throw immediately on uncertain delivery.
   // Preserve the LF-normalized text supplied by Core.
   sendMessage(handle: SessionHandle, message: AgentMessage): Promise<void>;
   // Close the owned representation; an already closed target is a success.
@@ -212,9 +211,9 @@ export type AgentEvent =
   | { type: "input_ready" }; // Execution ended; Agent can accept another ordinary prompt.
 ```
 
-- Subscribe before dispatch. Adapter observes the Session throughout the subscription, reconciles interruptions, and pushes current events in order without duplicate readiness events.
+- Subscribe before dispatch. Adapter observes the Session, reconciles interruptions, deduplicates readiness events, and pushes current events in order.
 - On `input_ready`, Core checks the current Assignment's Handoff and applies its recovery policy.
-- Do not emit `input_ready` while the Agent awaits external input. Adapter handles intervention through the platform and Supervisor AI. Core continues observing Handoff.
+- Emit `input_ready` only for ordinary prompt readiness. Route Agent requests for external input through the platform and Supervisor AI. Core continues observing Handoff.
 
 ### Core notifications
 
@@ -225,7 +224,7 @@ export interface ErrorDetail {
 }
 
 export type PauseAction =
-  | "continue" // Resume without repeating the affected operation.
+  | "continue" // Proceed to the next workflow step.
   | "retry" // Repeat an eligible operation.
   | "restart" // Restart the affected workflow explicitly.
   | "skip" // Skip only when Core permits it.
