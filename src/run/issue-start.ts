@@ -3,7 +3,7 @@ import type { LoadedProject } from "../config.ts";
 import type { ReservationIdentity } from "../recovery.ts";
 import type { ReservationMarkers, Ticket, Tracker } from "./contracts.ts";
 import { validateChildRepositories, type ReadOperation } from "./discovery.ts";
-import { OperatorCancelled, OperationStopped } from "./operations.ts";
+import { OperatorCancelled, OperationStopped, RunFault } from "./operations.ts";
 import { ensureRepositoryLabel } from "./repository-label.ts";
 import type { ViewerLookup } from "./viewer.ts";
 
@@ -80,9 +80,7 @@ export function startIssue(input: {
         if (scope.parent.state === "closed") {
           if (scope.parent.stateReason === "not_planned")
             throw new OperatorCancelled("Parent Ticket is cancelled");
-          throw new OperationStopped(
-            "Parent Ticket changed to a terminal state",
-          );
+          throw new RunFault("Parent Ticket changed to a terminal state");
         }
         validateChildRepositories(
           repository,

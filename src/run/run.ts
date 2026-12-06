@@ -239,11 +239,20 @@ async function executeProject(
         attempt,
       }),
     });
-  const viewer = cachedViewer(() =>
+  const shared = <T>(operation: Promise<T>): Promise<T> =>
+    operation.catch((error: unknown) => {
+      controller.abort(error);
+      throw error;
+    });
+  const cached = cachedViewer(() =>
     read("read_viewer", "authenticated gh viewer", () =>
       tracker.readViewer(signal),
     ),
   );
+  const viewer: ViewerLookup = {
+    ...cached,
+    read: () => shared(cached.read()),
+  };
   context = { ...context, viewer };
   context.signal?.throwIfAborted();
   const targetBranch =
@@ -274,8 +283,10 @@ async function executeProject(
   };
   let base: Promise<string> | undefined;
   const fetchBase = () =>
-    (base ??= read("fetch_target_branch", targetBranch, () =>
-      context.git.fetchTargetBranch(loaded.config.checkout, targetBranch),
+    (base ??= shared(
+      read("fetch_target_branch", targetBranch, () =>
+        context.git.fetchTargetBranch(loaded.config.checkout, targetBranch),
+      ),
     ));
   const attemptIssue = async (input: Parameters<typeof runStandalone>[0]) => {
     try {

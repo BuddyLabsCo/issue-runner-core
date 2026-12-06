@@ -2,7 +2,7 @@ import type { RunOptions, RunSummary } from "./run.ts";
 import { selectIssueBatch, type BatchTicket } from "./discovery.ts";
 import { integrateBatch } from "./integration.ts";
 import { runStandalone } from "./standalone.ts";
-import { TicketSkipped } from "./operations.ts";
+import { OperatorCancelled, RunFault, TicketSkipped } from "./operations.ts";
 
 export async function runBatch(
   input: Omit<Parameters<typeof runStandalone>[0], "number"> & {
@@ -50,10 +50,28 @@ export async function runBatch(
   const integrations: Parameters<typeof integrateBatch>[0]["ready"] = new Map();
   let delivered: number[] = [];
   let resolved: boolean;
-  const attempts = selection.batch.map(async (number) => {
+  const attempt = async (
+    number: number,
+    action: () => Promise<RunSummary>,
+  ): Promise<RunSummary> => {
     try {
       context.signal?.throwIfAborted();
-      return await runStandalone({
+      return await action();
+    } catch (error) {
+      if (error instanceof OperatorCancelled || error instanceof RunFault)
+        controller.abort(error);
+      context.signal?.throwIfAborted();
+      if (error instanceof TicketSkipped) return summary;
+      return {
+        ...summary,
+        outcome: "failed",
+        failure: `Issue #${number}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  };
+  const attempts = selection.batch.map((number) =>
+    attempt(number, () =>
+      runStandalone({
         number,
         ...(options.selector === "parent"
           ? { parentTicket: summary.parentTicket }
@@ -70,21 +88,26 @@ export async function runBatch(
           needsDocumentation ||= Boolean(trigger && labels.includes(trigger));
         },
         deferIntegration: (pullRequest, complete) => {
-          integrations.set(number, { pullRequest, complete });
+          integrations.set(number, {
+            pullRequest,
+            complete: () => attempt(number, complete),
+          });
         },
-      });
-    } catch (error) {
-      if (error instanceof TicketSkipped) return summary;
-      controller.abort(error);
-      throw error;
-    }
-  });
+      }),
+    ),
+  );
   try {
+    const settled = await Promise.all(attempts);
+    context.signal?.throwIfAborted();
     const results = await integrateBatch({
       batch: selection.batch,
       ready: integrations,
-      results: await Promise.all(attempts),
+      results: settled,
     });
+    context.signal?.throwIfAborted();
+    const failures = results.filter((result) => result.outcome === "failed");
+    if (failures.length)
+      throw new Error(failures.map((result) => result.failure).join("\n"));
     resolved = results.every(
       (result) =>
         result.outcome === "succeeded" || result.outcome === "no_work",

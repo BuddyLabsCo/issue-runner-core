@@ -34,6 +34,7 @@ import type { ReadOperation } from "./discovery.ts";
 import {
   OperationStopped,
   OperatorCancelled,
+  RunFault,
   scopeOperator,
 } from "./operations.ts";
 
@@ -145,7 +146,7 @@ async function executeStandalone(
       if (parent.state === "closed") {
         if (parent.stateReason === "not_planned")
           throw new OperatorCancelled("Parent Ticket is cancelled");
-        throw new Error("Parent Ticket changed to a terminal state");
+        throw new RunFault("Parent Ticket changed to a terminal state");
       }
       const children = await readChildren(
         repository,

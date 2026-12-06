@@ -6,6 +6,7 @@ import type { Clock, OperatorIO, RetryPolicy } from "./contracts.ts";
 export class OperatorCancelled extends Error {}
 export class OperationStopped extends Error {}
 export class TicketSkipped extends Error {}
+export class RunFault extends Error {}
 
 export async function cancellableSleep(
   clock: Clock,
@@ -244,6 +245,7 @@ async function attemptOperation<T>(
     if (
       error instanceof OperatorCancelled ||
       error instanceof OperationStopped ||
+      error instanceof RunFault ||
       error instanceof TicketSkipped
     )
       throw error;
