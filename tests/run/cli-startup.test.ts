@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { terminalInstallation } from "../fixtures/enhancement-installation.mjs";
 import { executeCli } from "../../src/cli.ts";
 import { createCliDependencies } from "../support/cli-dependencies.ts";
 import { createProject, validConfig } from "../support/cli-project.ts";
@@ -36,7 +35,7 @@ await test("help and version need no Project, credentials, plugin, or delivery r
       },
     });
     assert.equal(result.exitCode, 0);
-    assert.deepEqual(deps.terminal.calls, []);
+    assert.deepEqual(deps.adapter.calls, []);
     assert.match(messages.join("\n"), /generic-terminal/);
     if (argv[0] === "--version") {
       const manifest = JSON.parse(
@@ -95,7 +94,7 @@ await test("init creates a Project without credentials and refuses to overwrite 
     await readFile(path.join(launchDirectory, "demo/config.yaml"), "utf8"),
     config,
   );
-  assert.deepEqual(dependencies.terminal.calls, []);
+  assert.deepEqual(dependencies.adapter.calls, []);
   const runDependencies = createCliDependencies(launchDirectory);
   const generated = await executeCli(
     ["run", "--project", "demo", "--parent", "48"],
@@ -173,7 +172,6 @@ await test("public CLI import is inert and exports only runCli", () => {
 await test("public process entry handles signals after a pending factory and removes only its listeners", async (t) => {
   for (const signal of ["SIGINT", "SIGTERM"]) {
     const { root, directory } = await createProject(t);
-    const installation = terminalInstallation(path.join(root, "global prefix"));
     const child = spawnSync(
       process.execPath,
       [
@@ -189,30 +187,30 @@ await test("public process entry handles signals after a pending factory and rem
       const before = [process.listeners("SIGINT"), process.listeners("SIGTERM")];
       let release;
       let entered;
-      let settled = false;
+      let disposed = 0;
       const pending = new Promise(resolve => { release = resolve; });
       const started = new Promise(resolve => { entered = resolve; });
       const run = runCli({
         commandName: "generic-terminal", commandVersion: "2.3.4",
-        ...${JSON.stringify(installation)},
-        terminal: {
-          contractVersion: 2,
-          async createTerminalPlugin(config) {
-            assert.deepEqual(config, { agentStartDelay: 10, enhancements: {} });
+        adapter: {
+          contractVersion: 1,
+          async createPlatformAdapter(config) {
+            assert.deepEqual(config, {});
             assert.equal(arguments.length, 1);
             entered();
             await pending;
             const forbidden = async () => assert.fail("cancelled run must not use terminal");
-            return { createTab: forbidden, execute: forbidden, closeTab: forbidden };
+            return { startSession: forbidden, resumeSession: forbidden, sendMessage: forbidden, closeSession: forbidden, dispose: async () => { disposed++; } };
           }
         }
-      }).then(value => { assert.equal(value, undefined); settled = true; });
+      }).then(value => assert.equal(value, undefined));
       await started;
       process.emit(${JSON.stringify(signal)});
-      await Promise.resolve();
-      assert.equal(settled, false, "pending factories are not forcibly cancelled");
-      release();
       await run;
+      assert.equal(disposed, 0);
+      release();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(disposed, 1);
       assert.equal(process.exitCode, 1);
       assert.deepEqual([process.listeners("SIGINT"), process.listeners("SIGTERM")], before);
     `,
@@ -237,7 +235,7 @@ await test("public process entry handles signals after a pending factory and rem
 
 await test("public entry sets exitCode for success and handled failures and cleans listeners each time", async (t) => {
   const { root } = await createProject(t);
-  const installation = terminalInstallation(path.join(root, "global prefix"));
+
   const child = spawnSync(
     process.execPath,
     [
@@ -250,8 +248,7 @@ await test("public entry sets exitCode for success and handled failures and clea
     let calls = 0;
     const options = {
       commandName: "generic-terminal", commandVersion: "2.3.4",
-        ...${JSON.stringify(installation)},
-      terminal: { contractVersion: 2, async createTerminalPlugin() { calls++; throw new Error("factory rejected"); } }
+      adapter: { contractVersion: 1, async createPlatformAdapter() { calls++; throw new Error("factory rejected"); } }
     };
     for (const [args, expected, factories] of [
       [["--help"], 0, 0],
@@ -278,8 +275,5 @@ await test("public entry sets exitCode for success and handled failures and clea
   assert.ifError(child.error);
   assert.equal(child.status, 0, child.stderr);
   assert.match(child.stdout, /Unknown option.*--env/);
-  assert.match(
-    child.stdout,
-    /Unable to initialize generic-terminal: factory rejected/,
-  );
+  assert.match(child.stdout, /factory rejected/);
 });

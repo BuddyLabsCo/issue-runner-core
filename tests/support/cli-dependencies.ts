@@ -1,3 +1,5 @@
+import { adapterModule } from "./scripted-adapter.ts";
+export { adapterModule } from "./scripted-adapter.ts";
 /* eslint-disable @typescript-eslint/require-await -- Scripted external contracts retain asynchronous signatures. */
 import assert from "node:assert/strict";
 import type { CreateTabOptions, TabHandle } from "../../src/terminal.ts";
@@ -179,18 +181,6 @@ async function discoverParent(
     children,
     reservation: { id: reservationLabel, name: reservationLabel },
     viewer: testViewer,
-  };
-}
-
-export function terminalModule(plugin: TestTerminal) {
-  const calls: unknown[][] = [];
-  return {
-    contractVersion: 2 as const,
-    calls,
-    createTerminalPlugin(...args: [unknown]) {
-      calls.push(args);
-      return Promise.resolve(plugin);
-    },
   };
 }
 
@@ -442,15 +432,9 @@ export function createCliDependencies(launchDirectory: string) {
         effects.push("worktree");
       },
     },
-    enhancements: {} as Record<
-      string,
-      import("../../src/terminal.ts").EnhancementModule
-    >,
     commandName: "generic-terminal",
     commandVersion: "2.3.4",
-    terminalPackageRoot: launchDirectory,
-    terminalCliEntry: `${launchDirectory}/cli.mjs`,
-    terminal: terminalModule(terminalPlugin),
+    adapter: adapterModule(terminalPlugin),
     terminalPlugin,
     clock: {
       now() {

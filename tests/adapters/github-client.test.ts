@@ -275,20 +275,17 @@ await executableTest(
       { mode: 0o700 },
     );
 
-    const { launchDirectory, terminal, enhancements, clock } =
-      createCliDependencies(root);
+    const { launchDirectory, adapter, clock } = createCliDependencies(root);
     const pauses: string[] = [];
     const result = await executeCli(
       ["run", "--project", "demo", "--issue", "48"],
       {
         launchDirectory,
-        terminal,
-        enhancements,
+        adapter,
         clock,
         commandName: "generic-terminal",
         commandVersion: "2.3.4",
-        terminalPackageRoot: root,
-        terminalCliEntry: path.join(root, "cli.mjs"),
+
         operator: {
           write() {
             /* The fixture stops at the first Git command. */

@@ -59,7 +59,7 @@ for (const [purpose, create] of [
         renderPrompt(loadPrompt("probe"), {
           correction: assigned.length
             ? renderPrompt(loadPrompt("probe-correction"), {
-                reason: "Probe requires actual native identity",
+                reason: "Probe requires actual native identity only",
               })
             : "",
           issue: "50",
@@ -76,7 +76,7 @@ for (const [purpose, create] of [
       assigned.push(file);
       paths.set(role, assigned);
       await submit(...args);
-      if (assigned.length === 1) await publish(file, { sessionid: "latest" });
+      if (assigned.length === 1) await publish(file, {});
     };
     const result = await fixture.run();
     assert.ok(
@@ -102,9 +102,10 @@ for (const [purpose, create] of [
 await test("a retained documentation Probe without a saved identity requires an explicit restart", async (t) => {
   const fixture = await documentationRun(t);
   fixture.state.onProbe = async (assignment) => {
-    await publish(String(assignment.path), {
-      sessionid: fixture.state.probeCount === 1 ? "latest" : "current-native",
-    });
+    await publish(
+      String(assignment.path),
+      fixture.state.probeCount === 1 ? {} : { sessionid: "current-native" },
+    );
     if (fixture.state.probeCount === 2) fixture.controller.abort();
   };
   assert.equal((await fixture.run()).summary.outcome, "cancelled");

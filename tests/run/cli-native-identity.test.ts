@@ -49,10 +49,11 @@ await test("a changed recorded Review identity requires an explicit restart", as
   const saved = await fixture.snapshot();
   assert.deepEqual(saved.roles.review, {
     sessionid: "review-native/$&",
-    agent: "review-agent",
     resume: 'review-cli resume "review-native/$&"',
   });
-  await updateAgent(fixture, "review", { agent: "changed-review-agent" });
+  await updateAgent(fixture, "review", {
+    resume: 'changed-review --resume "{sessionref}"',
+  });
   fixture.dependencies.signal = new AbortController().signal;
   fixture.dependencies.operator.pause = async () => "q";
   const result = await fixture.run();
@@ -74,7 +75,7 @@ await test("a corrupt recorded Documentation identity requires an explicit resta
   fixture.state.onTask = async () => fixture.controller.abort();
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const saved = await fixture.snapshot();
-  assert.equal(saved.roles.documentation?.agent, "document-agent");
+  assert.ok(saved.roles.documentation?.resume);
   await writeFile(saved.invocation!.path, "{}");
   const file = path.join(
     fixture.directory,
@@ -88,7 +89,7 @@ await test("a corrupt recorded Documentation identity requires an explicit resta
       roles: {
         documentation: {
           ...saved.roles.documentation,
-          agent: "changed-document-agent",
+          resume: "changed-command",
         },
       },
     }),
@@ -119,7 +120,6 @@ await test("a changed identity for a role the remaining workflow cannot resume i
         ...saved.roles,
         documentation: {
           sessionid: "old-document-native",
-          agent: "old-document-agent",
           resume: 'old-document-cli --resume "old-document-native"',
         },
       },
@@ -161,7 +161,9 @@ await test("Agent changes for completed implementation and Review conversations 
   assert.equal(saved.reviews?.[0]?.result?.outcome, "passed");
   assert.ok(saved.roles.implement);
   assert.ok(saved.roles.review);
-  await updateAgent(fixture, "implement", { agent: "changed-implement-agent" });
+  await updateAgent(fixture, "implement", {
+    resume: 'changed-implement --resume "{sessionref}"',
+  });
   await updateAgent(fixture, "review", {
     resume: 'changed-review --resume "{sessionref}"',
   });
@@ -186,7 +188,9 @@ await test("a future Review round requires the saved Review identity", async (t)
   const saved = await fixture.snapshot();
   assert.equal(saved.reviews?.at(-1)?.result?.outcome, "findings");
   assert.ok(saved.reviews?.at(-1)?.fix?.result);
-  await updateAgent(fixture, "review", { agent: "changed-review-agent" });
+  await updateAgent(fixture, "review", {
+    resume: 'changed-review --resume "{sessionref}"',
+  });
   fixture.dependencies.signal = new AbortController().signal;
   fixture.dependencies.operator.pause = async () => "q";
   const before = fixture.state.submissions.length;
@@ -233,7 +237,9 @@ await test("a pending Review protects the saved implement identity for a possibl
   const saved = await fixture.snapshot();
   assert.equal(saved.reviews?.[0]?.result, undefined);
   assert.ok(saved.roles.implement);
-  await updateAgent(fixture, "implement", { agent: "changed-implement-agent" });
+  await updateAgent(fixture, "implement", {
+    resume: 'changed-implement --resume "{sessionref}"',
+  });
   fixture.dependencies.signal = new AbortController().signal;
   fixture.dependencies.operator.pause = async () => "q";
   const before = fixture.state.submissions.length;
@@ -264,7 +270,9 @@ await test("an unfinished no-change fix requires the saved implement identity", 
   const saved = await fixture.snapshot();
   assert.equal(saved.phase, "fixing_review");
   assert.ok(saved.noChange?.fix);
-  await updateAgent(fixture, "implement", { agent: "changed-implement-agent" });
+  await updateAgent(fixture, "implement", {
+    resume: 'changed-implement --resume "{sessionref}"',
+  });
   fixture.dependencies.signal = new AbortController().signal;
   fixture.dependencies.operator.pause = async () => "q";
   const before = fixture.state.submissions.length;
@@ -292,7 +300,9 @@ await test("an accepted no-change fix still requires the saved Review identity",
   const saved = await fixture.snapshot();
   assert.equal(saved.result?.outcome, "no_change");
   assert.equal(saved.noChange?.fix?.result?.outcome, "committed");
-  await updateAgent(fixture, "review", { agent: "changed-review-agent" });
+  await updateAgent(fixture, "review", {
+    resume: 'changed-review --resume "{sessionref}"',
+  });
   fixture.dependencies.signal = new AbortController().signal;
   fixture.dependencies.operator.pause = async () => "q";
   const before = fixture.state.submissions.length;
@@ -384,7 +394,7 @@ await test("a completed CI repair ignores changed repair identity while its push
   assert.ok(attempt.result);
   assert.equal(attempt.pushed, undefined);
   await updateAgent(fixture, "ciRepair", {
-    agent: "changed-ci-repair-agent",
+    resume: 'changed-ci-repair --resume "{sessionref}"',
   });
   fixture.dependencies.signal = new AbortController().signal;
   const pushes = fixture.publicationState.pushes;
@@ -403,7 +413,6 @@ await test("a changed recorded conflict repair identity requires an explicit res
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const saved = await fixture.snapshot();
   const attempt = saved.publication!.conflictRepair!.attempts.at(-1)!;
-  assert.ok(attempt.agent);
   assert.ok(attempt.resume);
   await writeFile(attempt.invocation!.path, "{}");
   await updateAgent(fixture, "conflictRepair", {

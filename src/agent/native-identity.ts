@@ -31,7 +31,6 @@ export function nativeSession(
 ): NativeSession {
   return {
     sessionid,
-    agent: profile.agent,
     resume: profile.resume.replaceAll("{sessionref}", () => sessionid),
   };
 }
@@ -45,11 +44,7 @@ function assertNativeSession(
   const expected = nonempty(sessionid)
     ? nativeSession(profile, sessionid)
     : undefined;
-  if (
-    expected === undefined ||
-    saved.agent !== expected.agent ||
-    saved.resume !== expected.resume
-  )
+  if (expected === undefined || saved.resume !== expected.resume)
     throw new Error(
       `unable to recover: native ${label} conversation identity changed; restart to use the current Agent configuration`,
     );

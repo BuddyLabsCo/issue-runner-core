@@ -116,7 +116,7 @@ await test("explicit whole-Issue restart retains failed resources and resets onl
   assert.deepEqual(fixture.state.cleanup, []);
 });
 
-await test("uncertain native resume delivery offers same-tab continuation, skip or exit", async (t) => {
+await test("uncertain native resume launch offers explicit restart or exit", async (t) => {
   const fixture = await implementationRun(t);
   fixture.state.onTask = async () => fixture.controller.abort();
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
@@ -126,7 +126,7 @@ await test("uncertain native resume delivery offers same-tab continuation, skip 
   fixture.dependencies.operator.pause = async (message) => {
     assert.match(
       message,
-      /Operation failed: .*delivery is uncertain.*will not be replayed: native context unavailable.*Enter to retry, s to skip Issue #50, q\/EOF to cancel/u,
+      /Enter to restart the entire Issue #50, or q to exit Runner/u,
     );
     pauses += 1;
     return "q";
@@ -142,7 +142,7 @@ await test("uncertain native resume delivery offers same-tab continuation, skip 
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "cancelled", JSON.stringify(result));
   assert.equal(pauses, 1);
-  assert.ok(!fixture.dependencies.messages.includes("unable to recover"));
+  assert.ok(fixture.dependencies.messages.includes("unable to recover"));
   assert.deepEqual((await fixture.snapshot()).roles, saved.roles);
   assert.equal(fixture.state.probeCount, 1);
   assert.equal(fixture.state.taskCount, 1);

@@ -78,11 +78,7 @@ for (const scenario of [
   });
 }
 
-for (const scenario of [
-  "PR metadata",
-  "generated identity",
-  "wrong ownership",
-] as const) {
+for (const scenario of ["PR metadata", "wrong ownership"] as const) {
   await test(`reviewer Probe rejects ${scenario} without spending a Review round`, async (t) => {
     const fixture = await reviewRun(t, 1);
     const probe = fixture.state.onProbe;
@@ -95,7 +91,6 @@ for (const scenario of [
         sessionid: "independent-reviewer",
       };
       if (scenario === "PR metadata") invalid.pr_title = "Not allowed";
-      if (scenario === "generated identity") invalid.sessionid = "latest";
       if (scenario === "wrong ownership") invalid.ticket = 999;
       await publish(String(assignment.path), invalid);
     };

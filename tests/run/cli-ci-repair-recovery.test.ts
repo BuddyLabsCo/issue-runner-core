@@ -436,7 +436,7 @@ await test("repair pushes retain the discovery deadline across cancellation and 
   const before = await fixture.snapshot();
   assert.equal(before.publication!.ciRepair!.attempts[0]!.pushed, true);
   assert.deepEqual(fixture.publicationState.discoveries, [
-    before.publication!.discoveryNotBefore! - 40_000,
+    before.publication!.discoveryNotBefore! - 30_000,
     before.publication!.discoveryNotBefore! - 30_000,
     before.publication!.discoveryNotBefore! - 30_000,
   ]);

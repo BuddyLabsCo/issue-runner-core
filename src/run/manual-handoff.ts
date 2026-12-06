@@ -79,16 +79,14 @@ export async function reopenPrimaryTab(
     )
       throw new Error("Missing native conversation identity");
     const expected = nativeSession(profile, saved.sessionid);
-    if (saved.agent !== expected.agent || saved.resume !== expected.resume)
+    if (saved.resume !== expected.resume)
       throw new Error("Native conversation identity changed");
-    const identity = await context.resumeManually(
-      {
-        cwd: progress.worktree,
-        label: `issue-${input.number} ${role} (manual)`,
-        submitKey: profile.submitKey ?? "Enter",
-      },
-      expected.resume,
-    );
+    const { nativeSessionReference: identity } = await context.resumeManually({
+      cwd: progress.worktree,
+      label: `issue-${input.number} ${role} (manual)`,
+      command: expected.resume,
+      nativeSessionReference: saved.sessionid,
+    });
     if (identity !== undefined && identity !== saved.sessionid)
       throw new Error("Unexpected native conversation identity");
   } catch (error) {

@@ -7,8 +7,8 @@ import { AuditLog } from "./audit.ts";
 import { GitHubTracker } from "./adapters/github-tracker.ts";
 import { GitHubCodeHost } from "./adapters/github-code-host.ts";
 import { LocalGitWorkspace } from "./adapters/git-workspace.ts";
-import { discoverEnhancements } from "./adapters/enhancement-discovery.ts";
-import { loadTerminalPlugin } from "./adapters/terminal-plugin.ts";
+import { adapterContractVersion, type PlatformAdapter } from "./adapter.ts";
+import { cancellableOperation } from "./run/operations.ts";
 import type {
   Tracker,
   CodeHost,
@@ -22,9 +22,6 @@ import { renderRunReport } from "./run/report.ts";
 import { OperatorCancelled, supervisedAuditWrite } from "./run/operations.ts";
 
 export interface CliDependencies extends CliOptions {
-  enhancements?: Readonly<
-    Record<string, import("./terminal.ts").EnhancementModule>
-  >;
   launchDirectory: string;
   operator: OperatorIO;
   clock?: Clock;
@@ -225,6 +222,20 @@ export async function executeRun(
   let targetBranch = "unresolved";
   let summary: RunSummary | undefined;
   let runId: string | undefined;
+  let adapter: PlatformAdapter | undefined;
+  let finished = false;
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed || typeof adapter?.dispose !== "function") return;
+    disposed = true;
+    try {
+      await adapter.dispose();
+    } catch (error) {
+      dependencies.operator.write(
+        `Platform Adapter disposal failed: ${String(error)}`,
+      );
+    }
+  };
   try {
     dependencies.signal?.throwIfAborted();
     const options = parseArguments(argv, dependencies.commandName);
@@ -243,18 +254,49 @@ export async function executeRun(
       throw new Error("issueList must not be empty for value-less --issue");
     targetBranch = loaded.config.targetBranch ?? "unresolved";
     const liveRunId = (runId = randomUUID());
-    const enhancements =
-      dependencies.enhancements ??
-      (await discoverEnhancements(
-        dependencies,
-        Object.values(loaded.config.agents).map((profile) => profile.agent),
-        (message) => dependencies.operator.write(message),
-      ));
-    const terminalPlugin = await loadTerminalPlugin(
-      dependencies.commandName,
-      dependencies.terminal,
-      loaded.config.terminalPlugins,
-    );
+    const module = dependencies.adapter;
+    if (module?.contractVersion !== adapterContractVersion)
+      throw new Error("Platform Adapter requires contractVersion 1");
+    if (typeof module.createPlatformAdapter !== "function")
+      throw new Error(
+        "Platform Adapter requires createPlatformAdapter(config) factory",
+      );
+    const initializing = Promise.resolve().then(async () => {
+      dependencies.signal?.throwIfAborted();
+      adapter = await module.createPlatformAdapter(
+        loaded.config.platformAdapter,
+      );
+      if (finished) await dispose();
+      return adapter;
+    });
+    void initializing.catch((error: unknown) => {
+      if (finished)
+        dependencies.operator.write(
+          `Late Platform Adapter initialization failed: ${String(error)}`,
+        );
+    });
+    const instance = dependencies.signal
+      ? await cancellableOperation(() => initializing, dependencies.signal)
+      : await initializing;
+    if (
+      !instance ||
+      typeof instance !== "object" ||
+      [
+        "startSession",
+        "resumeSession",
+        "sendMessage",
+        "closeSession",
+        "dispose",
+      ].some((method) => typeof Reflect.get(instance, method) !== "function") ||
+      ["subscribeSessionEvents", "onCoreNotification"].some(
+        (method) =>
+          Reflect.has(instance, method) &&
+          typeof Reflect.get(instance, method) !== "function",
+      )
+    )
+      throw new Error(
+        "Invalid Platform Adapter: required and provided optional methods must be callable",
+      );
     dependencies.signal?.throwIfAborted();
     const clock = dependencies.clock ?? {
       now: () => new Date(),
@@ -286,8 +328,7 @@ export async function executeRun(
         clock,
         operator: dependencies.operator,
         git: dependencies.gitWorkspace ?? new LocalGitWorkspace(),
-        terminal: terminalPlugin,
-        enhancements,
+        adapter: instance,
         ...(dependencies.signal === undefined
           ? {}
           : { signal: dependencies.signal }),
@@ -339,5 +380,8 @@ export async function executeRun(
         : `Startup ${cancelled ? "cancelled" : "failed"} (${dependencies.commandName}): ${reason.replace(/\s+/gu, " ").trim()}`,
     );
     return { exitCode: 1, summary: failed, logPath };
+  } finally {
+    finished = true;
+    await dispose();
   }
 }

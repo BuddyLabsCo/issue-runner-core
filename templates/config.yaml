@@ -2,8 +2,7 @@
 # An interrupted Run resumes when its Run scope is unchanged: project directory,
 # repository, checkout, effective target branch, selected work, the Issue list
 # used by Parent or value-less Issue selection, and Review settings. A saved
-# native conversation also requires the same agents.<role>.agent value and exact
-# resume command. Other edits apply only when no saved conversation is resumed.
+# native conversation also requires the exact expanded resume command. Other edits apply only when no saved conversation is resumed.
 # Older configuration-byte checkpoints are ignored.
 
 repository: your-account/your-repository # GitHub owner/repo matching the checkout.
@@ -31,47 +30,30 @@ tracker:
 codeHost:
   adminMerge: false # Request administrator merge. GitHub still enforces bypass permissions.
 
-terminalPlugins:
-  agentStartDelay: 10 # Seconds after command submission for Agents without an enhancement (0..2147483.647).
-  # Shared options passed unchanged to every loaded Agent enhancement;
-  enhancements:
-    readyTimeout: 20 # Seconds per readiness attempt; finite, positive number.
-    retryLimit: 3 # Recovery requests per Assignment, separately for errors and missing handoffs; 0 disables both.
-    retryDelay: [10, 20, 40] # Seconds before error recovery; nonempty, nonnegative list; last value repeats.
-    handoffRecoveryDelaySeconds: 120 # Seconds before each missing-handoff recovery request; finite, nonnegative number.
+platformAdapter: {} # Platform-owned settings; opaque to Core.
 
 # Each role runs the configured shell commands; install and authenticate its Agent first.
 agents:
   implement: # Required implementation role.
-    agent: codebuddy # Identifier used to find optional issue-runner-agent-<agent> packages.
     # Windows PowerShell: start/resume use $env:CODEBUDDY_IS_SANDBOX="1"; codebuddy ...
     # Full shell command, sent unchanged; adapt quoting and flags to your shell.
     start: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --model deepseek-v4.1-flash --effort max --dangerously-skip-permissions'
     # Must contain {sessionref}; Runner replaces it with the saved native reference.
     resume: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --resume "{sessionref}" --dangerously-skip-permissions'
-    submitKey: Enter # Task-input chord; defaults to Enter. Commands always launch with Enter.
   review: # Required when workflow.review is true.
-    agent: codex
     start: 'codex --remote unix:// --model gpt-6.1-sol -c model_reasoning_effort="high" -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox'
     resume: 'codex resume "{sessionref}" --remote unix:// -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox'
-    submitKey: Enter
   ciRepair: # Required CI repair role.
-    agent: codebuddy
     # Windows PowerShell: start/resume use $env:CODEBUDDY_IS_SANDBOX="1"; codebuddy ...
     start: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --model deepseek-v4.1-flash --effort max --dangerously-skip-permissions'
     resume: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --resume "{sessionref}" --dangerously-skip-permissions'
-    submitKey: Enter
   conflictRepair: # Required merge-conflict repair role.
-    agent: codebuddy
     # Windows PowerShell: start/resume use $env:CODEBUDDY_IS_SANDBOX="1"; codebuddy ...
     start: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --model deepseek-v4.1-flash --effort max --dangerously-skip-permissions'
     resume: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --resume "{sessionref}" --dangerously-skip-permissions'
-    submitKey: Enter
   documentation: # Required for --document or automatic documentation.
-    agent: claude
     start: 'claude --model claude-opus-5-5 --effort high --dangerously-skip-permissions'
     resume: 'claude --resume "{sessionref}" --dangerously-skip-permissions'
-    submitKey: Enter
 
 # Timeouts in positive minutes.
 timeouts:

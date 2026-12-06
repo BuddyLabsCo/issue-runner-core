@@ -308,7 +308,7 @@ await test("resumed Parent work uses the current required-checks timeout", async
   assert.match(pause ?? "", /Required checks timed out/u);
   assert.deepEqual(
     sleeps.filter((ms) => ms !== 250),
-    [10_000, 30_000, 10_000, 5_000],
+    [30_000, 10_000, 5_000],
   );
 });
 

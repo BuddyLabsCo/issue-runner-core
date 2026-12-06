@@ -9,7 +9,7 @@ import { executeCli } from "../../src/cli.ts";
 import { createProject, validConfig } from "../support/cli-project.ts";
 import {
   createCliDependencies,
-  terminalModule,
+  adapterModule,
 } from "../support/cli-dependencies.ts";
 
 const command = [
@@ -93,7 +93,7 @@ await test("one standalone implementation persists verified completion before cl
         effects.push(`sleep:${ms}`);
       },
     },
-    terminal: terminalModule({
+    adapter: adapterModule({
       ...deps.terminalPlugin,
       async createTab(options) {
         assert.equal(options.cwd, worktree);
@@ -172,7 +172,6 @@ await test("one standalone implementation persists verified completion before cl
     "verify",
     "open",
     "start",
-    "sleep:10000",
     "probe",
     "task",
     "verify",

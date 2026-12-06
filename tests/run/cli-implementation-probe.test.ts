@@ -30,9 +30,10 @@ await test("superseded Probe output cannot satisfy the active path", async (t) =
   const paths: string[] = [];
   fixture.state.onProbe = async (assignment) => {
     paths.push(String(assignment.path));
-    await publish(paths[0]!, {
-      sessionid: paths.length === 1 ? "latest" : "actual-native-session",
-    });
+    await publish(
+      paths[0]!,
+      paths.length === 1 ? {} : { sessionid: "actual-native-session" },
+    );
   };
   fixture.state.onSleep = async (ms) => {
     if (ms === 250) fixture.controller.abort();
@@ -56,9 +57,10 @@ await test("invalid Probes receive immediate feedback beyond the Operator retry 
     assignments.push(assignment);
     const progress = await fixture.snapshot();
     assert.equal(progress.probe?.path, assignment.path);
-    await publish(String(assignment.path), {
-      sessionid: assignments.length < 5 ? "latest" : "actual-native-session",
-    });
+    await publish(
+      String(assignment.path),
+      assignments.length < 5 ? {} : { sessionid: "actual-native-session" },
+    );
   };
   fixture.state.onSleep = async (ms) => {
     if (ms === 250) fixture.controller.abort();

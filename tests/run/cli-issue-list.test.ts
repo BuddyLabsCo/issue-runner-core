@@ -260,7 +260,7 @@ await test("empty and invalid lists fail at startup before external reads or del
     assert.equal(result.summary.outcome, "failed");
     assert.equal(result.logPath, null);
     assert.match(result.summary.failure!, /issueList/u);
-    assert.deepEqual(deps.terminal.calls, []);
+    assert.deepEqual(deps.adapter.calls, []);
     assert.deepEqual(deps.reads, []);
     assert.deepEqual(deps.effects, []);
   }

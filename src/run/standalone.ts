@@ -22,7 +22,7 @@ import type {
 } from "./contracts.ts";
 import { publishImplementation } from "./publication.ts";
 import { recoveringRead, restoreExecution } from "./execution-recovery.ts";
-import { cleanupExecution, executionTerminal } from "./cleanup.ts";
+import { cleanupExecution, executionAdapter } from "./cleanup.ts";
 import type { RunContext, RunSummary } from "./run.ts";
 import { viewerOf } from "./viewer.ts";
 import type { TicketReport } from "./report.ts";
@@ -237,7 +237,7 @@ async function executeStandalone(
     }
     return selected.reason === undefined;
   };
-  let tabs: ReturnType<typeof executionTerminal> | undefined;
+  let tabs: ReturnType<typeof executionAdapter> | undefined;
   const stageInput = (progress: ImplementationProgress): IssueStageContext => ({
     runId: context.runId,
     loaded,
@@ -254,15 +254,12 @@ async function executeStandalone(
     onPrimaryTab: (open) => {
       handoff.primaryTabOpen = open;
     },
-    withEnvironment: (action) => context.git.withAgentEnvironment(root, action),
-    terminal: (tabs ??= executionTerminal({
-      terminal: context.terminal,
+    adapter: (tabs ??= executionAdapter({
+      adapter: context.adapter,
       progress,
       read,
-    })).terminal,
+    })).adapter,
     submitText: (action) => tabs!.submitText(action),
-    ...(context.enhancements ? { enhancements: context.enhancements } : {}),
-    ...(context.confirmations ? { confirmations: context.confirmations } : {}),
     clock: context.clock,
     operator: context.operator,
     ...(context.signal ? { signal: context.signal } : {}),

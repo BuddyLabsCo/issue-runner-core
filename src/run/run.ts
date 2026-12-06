@@ -14,12 +14,15 @@ import type {
   GitWorkspace,
   Ticket,
 } from "./contracts.ts";
-import type { CreateTabOptions, TerminalPlugin } from "../terminal.ts";
+import type {
+  PlatformAdapter,
+  ResumeSessionOptions,
+  OpenedSession,
+} from "../adapter.ts";
 import type { AuditLog } from "../audit.ts";
 import type { ImplementationProgress } from "../recovery.ts";
 import {
   boundedOperation,
-  cancellableOperation,
   cancellableSleep,
   externalRead,
   serializeOperator,
@@ -53,14 +56,10 @@ export interface RunContext {
   advance?: <T>(action: () => Promise<T>) => Promise<T>;
   confirmations?: TerminalConfirmations;
   git: GitWorkspace;
-  terminal: TerminalPlugin;
+  adapter: PlatformAdapter;
   resumeManually: (
-    options: Omit<CreateTabOptions, "env" | "signal">,
-    command: string,
-  ) => Promise<string | void>;
-  enhancements?: Readonly<
-    Record<string, import("../terminal.ts").EnhancementModule>
-  >;
+    options: Omit<ResumeSessionOptions, "signal">,
+  ) => Promise<OpenedSession>;
   signal?: AbortSignal;
   retained?: Map<string, ImplementationProgress | undefined>;
   reports?: TicketReport[];
@@ -169,7 +168,7 @@ async function executeProject(
     requestSquashMerge: (input) =>
       operator.advance(() => host.requestSquashMerge(input)),
   };
-  const { clock, git, terminal } = context;
+  const { clock, git, adapter } = context;
   context = {
     ...context,
     signal,
@@ -193,33 +192,28 @@ async function executeProject(
       withAgentEnvironment: (directory, action) =>
         operator.advance(() => git.withAgentEnvironment(directory, action)),
     },
-    terminal: {
-      createTab: (options) =>
+    adapter: {
+      startSession: (options) =>
+        operator.advance(() => {
+          options.signal.throwIfAborted();
+          return adapter.startSession(options);
+        }),
+      resumeSession: (options) =>
+        operator.advance(() => {
+          options.signal.throwIfAborted();
+          return adapter.resumeSession(options);
+        }),
+      sendMessage: (handle, message) =>
+        operator.advance(() => adapter.sendMessage(handle, message)),
+      closeSession: (handle) =>
         operator.advance(() =>
           boundedOperation(
-            async () => {
-              const tab = await terminal.createTab(options);
-              return {
-                handle: tab.handle,
-                io: tab.io,
-              };
-            },
-            `terminal createTab ${options.label}`,
+            () => adapter.closeSession(handle),
+            "Session cleanup is unresolved",
             signal,
           ),
         ),
-      execute: (tab, command) =>
-        operator.advance(() =>
-          cancellableOperation(() => terminal.execute(tab, command), signal),
-        ),
-      closeTab: (tab) =>
-        operator.advance(() =>
-          boundedOperation(
-            () => terminal.closeTab(tab),
-            "terminal closeTab; cleanup is unresolved",
-            signal,
-          ),
-        ),
+      dispose: () => adapter.dispose(),
     },
   };
   const read: ReadOperation = (operation, target, action, settings) =>
@@ -259,18 +253,15 @@ async function executeProject(
     scope,
     ownershipId: randomUUID(),
     inputHash: runScopeId(scope),
-    resumeManually: (options, command) =>
-      git.withAgentEnvironment(loaded.directory, async (env) => {
-        // Manual takeover is independent of the cancelled Run signal.
-        const tab = await boundedOperation(
-          () => terminal.createTab({ ...options, env }),
-          "Open manual takeover tab",
-        );
-        return boundedOperation(
-          () => terminal.execute(tab.handle, command),
-          "Resume native conversation",
-        );
-      }),
+    resumeManually: (options) =>
+      boundedOperation(
+        () =>
+          adapter.resumeSession({
+            ...options,
+            signal: new AbortController().signal,
+          }),
+        "Resume native conversation",
+      ),
   };
   let base: Promise<string> | undefined;
   const fetchBase = () =>
