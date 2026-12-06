@@ -157,7 +157,7 @@ await test("cancellation before implementation acceptance does not open a manual
   assert.equal(fixture.state.manualTabs.length, 0);
 });
 
-await test("failure to reopen the manual tab does not change the publication outcome", async (t) => {
+await test("retry after a transient manual takeover failure resumes the saved Session without changing publication", async (t) => {
   const fixture = await publicationRun(t);
   const create = fixture.dependencies.terminalPlugin.createTab.bind(
     fixture.dependencies.terminalPlugin,
@@ -174,6 +174,17 @@ await test("failure to reopen the manual tab does not change the publication out
   };
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "incomplete");
+  assert.match(result.summary.tickets![0]!.detail, /CI-ready.*retained/);
+  assert.equal(attempts, 2);
+  const saved = await fixture.snapshot();
+  assert.equal(saved.publication?.phase, "checks_ready");
+  assert.equal(fixture.state.manualTabs.length, 1);
+  const manual = fixture.state.manualTabs[0]!;
+  assert.deepEqual(manual.commands, [saved.roles.implement!.resume]);
+  assert.equal(manual.options.cwd, saved.worktree);
+  assert.ok(!fixture.state.closedTabs.includes(manual.handle));
+  assert.equal(fixture.publicationState.creations, 1);
+  assert.equal(fixture.publicationState.pushes, 1);
   assert.ok(
     fixture.dependencies.messages.some((message) =>
       message.includes("Unable to reopen implement tab: terminal unavailable"),

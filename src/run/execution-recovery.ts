@@ -323,22 +323,17 @@ export async function restoreExecution(input: {
         );
       if (restored.manualProbe !== undefined) {
         const probe = object(restored.manualProbe);
-        const pending =
-          probe.uncertainSubmission === undefined
-            ? undefined
-            : object(probe.uncertainSubmission);
         if (
           !restored.result ||
           !owned(probe.path) ||
           !path.basename(probe.path).startsWith(`${number}-manual-probe-`) ||
           !probe.path.endsWith(".json") ||
           !nonempty(probe.assignmentId) ||
-          (pending &&
-            (pending.assignmentId !== probe.assignmentId ||
-              pending.handoffPath !== probe.path ||
-              !nonempty(pending.messageId) ||
-              !nonempty(pending.text) ||
-              !nonempty(pending.error)))
+          !validSubmission(
+            probe.uncertainSubmission,
+            probe.assignmentId,
+            probe.path,
+          )
         )
           throw new Error("unable to recover: invalid manual Probe checkpoint");
       }
@@ -433,6 +428,16 @@ function applyCurrentTimeouts(
   }
 }
 
+function validSubmission(pending: unknown, id: unknown, file: unknown) {
+  if (pending === undefined) return true;
+  const saved = object(pending);
+  return (
+    saved.assignmentId === id &&
+    saved.handoffPath === file &&
+    [id, file, saved.messageId, saved.text, saved.error].every(nonempty)
+  );
+}
+
 function validateRetryProgress(progress: ImplementationProgress): void {
   try {
     const stages = [
@@ -461,17 +466,10 @@ function validateRetryProgress(progress: ImplementationProgress): void {
         ],
       ] as const) {
         if (pending === undefined) continue;
-        const saved = object(pending);
         if (
           stage.result !== undefined ||
-          !nonempty(id) ||
-          !nonempty(file) ||
-          saved.assignmentId !== id ||
-          saved.handoffPath !== file ||
-          stage.superseded.includes(file) ||
-          !nonempty(saved.messageId) ||
-          !nonempty(saved.text) ||
-          !nonempty(saved.error) ||
+          !validSubmission(pending, id, file) ||
+          stage.superseded.some((superseded) => superseded === file) ||
           (pending === stage.uncertainSubmission &&
             stage.pendingPrompt !== undefined)
         )

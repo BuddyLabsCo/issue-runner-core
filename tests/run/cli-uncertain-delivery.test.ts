@@ -1,10 +1,10 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import fs, { readFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { executeCli } from "../../src/cli.ts";
 import { ciRepairRun } from "../support/ci-repair-run.ts";
 import test from "node:test";
-import { setImmediate } from "node:timers/promises";
 import type { AgentEvent, AgentMessage } from "../../src/adapter.ts";
 import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
 import {
@@ -162,8 +162,29 @@ for (const decision of [
         if (decision === "late-result") {
           fixture.state.evidence.commits = committed().commits;
           await publish(saved.invocation!.path, committed());
-          callbacks.get(handles[0]!)!({ type: "input_ready" });
-          await setImmediate();
+          const observed = deferred<void>();
+          let reads = 0;
+          const originalRead = fs.readFile.bind(fs);
+          t.mock.method(
+            fs,
+            "readFile",
+            async (...args: Parameters<typeof fs.readFile>) => {
+              const result = await originalRead(...args);
+              if (args[0] === saved.invocation!.path && ++reads === 2)
+                observed.resolve();
+              return result;
+            },
+          );
+          syncBuiltinESMExports();
+          t.after(() => {
+            t.mock.restoreAll();
+            syncBuiltinESMExports();
+          });
+          const ready = callbacks.get(handles[0]!)!;
+          ready({ type: "input_ready" });
+          ready({ type: "input_ready" });
+          await observed.promise; // The second read cannot begin until the first observation has completed.
+          assert.equal(reads, 2);
           assert.equal(control.pauses[0]!.pauseId, first.pauseId);
           assert.equal(control.pauses.length, 1);
           assert.equal(messages.length, 1);
