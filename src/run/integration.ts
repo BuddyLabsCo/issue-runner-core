@@ -16,11 +16,7 @@ import type {
 import type { ReadOperation } from "./discovery.ts";
 import type { RunContext, RunSummary } from "./run.ts";
 import { pendingRepair } from "./repair.ts";
-import {
-  OperationStopped,
-  pauseForOperator,
-  TicketSkipped,
-} from "./operations.ts";
+import { OperationStopped, pauseForOperator } from "./operations.ts";
 
 export async function integrateImplementation(input: {
   progress: ImplementationProgress;
@@ -431,7 +427,8 @@ export async function integrateBatch(input: {
       (number, index) =>
         !ready.has(number) &&
         results[index]!.outcome !== "no_work" &&
-        results[index]!.outcome !== "succeeded",
+        results[index]!.outcome !== "succeeded" &&
+        results[index]!.outcome !== "failed",
     )
   )
     return results;
@@ -443,12 +440,10 @@ export async function integrateBatch(input: {
   );
   for (const [number, integration] of ordered) {
     const index = batch.indexOf(number);
-    try {
-      results[index] = await integration.complete();
-    } catch (error) {
-      if (!(error instanceof TicketSkipped)) throw error;
-    }
-    if (results[index]!.outcome !== "succeeded") break;
+    if (results[index]!.outcome === "failed") continue;
+    const result = await integration.complete();
+    results[index] = result;
+    if (result.outcome !== "succeeded" && result.outcome !== "failed") break;
   }
   return results;
 }

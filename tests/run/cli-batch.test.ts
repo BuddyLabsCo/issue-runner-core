@@ -280,58 +280,6 @@ await test("invalid Batch ownership or membership fails closed before dispatch",
   }
 });
 
-await test("a failed Issue cancels a sibling's delayed startup and waits for its resources to be retained", async (t) => {
-  const fixture = await parentRun(t, [child(51), child(52)]);
-  const siblingStarted = deferred<void>();
-  const releaseSibling = deferred<void>();
-  let starts = 0;
-  const start = fixture.dependencies.terminalPlugin.execute.bind(
-    fixture.dependencies.terminalPlugin,
-  );
-  fixture.dependencies.terminalPlugin.execute = async (tab, command) => {
-    await start(tab, command);
-    starts += 1;
-    if (starts === 1) await siblingStarted.promise;
-    else {
-      siblingStarted.resolve();
-      await releaseSibling.promise;
-    }
-    return undefined;
-  };
-  const submitText = fixture.dependencies.terminalPlugin.onInput.bind(
-    fixture.dependencies.terminalPlugin,
-  );
-  let failureStarted = false;
-  fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
-    if (text.startsWith("Implementation assignment\n")) {
-      failureStarted = true;
-      throw new Error("Issue transport failed");
-    }
-    assert.equal(
-      failureStarted,
-      false,
-      "no follow-ups after a sibling failure",
-    );
-    await submitText(tab, text);
-  };
-  const result = await fixture.run();
-  releaseSibling.resolve();
-  assert.equal(result.summary.outcome, "failed");
-  assert.match(result.summary.failure!, /Issue transport failed/u);
-  assert.deepEqual(fixture.dispatched, []);
-  const checkpoints = await Promise.all(
-    [51, 52].map((number) => progress(fixture.directory, number)),
-  );
-  assert.equal(
-    checkpoints.some((item) => item.phase === "implementing"),
-    true,
-  );
-  assert.equal(
-    checkpoints.some((item) => item.phase === "worktree_created"),
-    true,
-  );
-});
-
 await test("concurrent Git failures keep FIFO Operator Pauses and sibling gating through unsupported input", async (t) => {
   const fixture = await parentRun(t, [child(51), child(52)], {
     ...validConfig,

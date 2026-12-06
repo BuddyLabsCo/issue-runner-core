@@ -9,7 +9,7 @@ import {
   type BatchProgress,
 } from "../recovery.ts";
 import type { ChildPage, Ticket, Tracker } from "./contracts.ts";
-import { OperationStopped, type OperationOptions } from "./operations.ts";
+import { RunFault, type OperationOptions } from "./operations.ts";
 import type { RunContext } from "./run.ts";
 import type { RunScope } from "./scope.ts";
 import { viewerOf } from "./viewer.ts";
@@ -62,7 +62,7 @@ export function validateChildRepositories(
       (repositoryId !== undefined && child.repositoryId !== repositoryId),
   );
   if (foreignChild)
-    throw new OperationStopped(
+    throw new RunFault(
       `cross-repository child ${foreignChild.repository}#${foreignChild.number} is unsupported`,
     );
 }
