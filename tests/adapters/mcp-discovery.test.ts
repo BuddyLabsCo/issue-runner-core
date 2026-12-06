@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -10,6 +11,7 @@ import {
   rm,
   writeFile,
   stat,
+  unlink,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,7 +29,7 @@ const platform = fileURLToPath(
 
 await test(
   "MCP discovers independent Runs even during audit initialization Pause",
-  { timeout: 30000 },
+  { timeout: 90000 },
   async (t) => {
     const home = await mkdtemp(join(tmpdir(), "runner-mcp-home-"));
     t.after(() => rm(home, { recursive: true, force: true }));
@@ -65,7 +67,7 @@ await test(
         output += chunk.toString();
       });
       const exited = new Promise<number | null>((resolve) =>
-        child.once("exit", resolve),
+        child.once("close", resolve),
       );
       t.after(async () => {
         child.kill();
@@ -82,14 +84,26 @@ await test(
     });
     const client = new Client({ name: "supervisor-test", version: "1" });
     t.after(() => client.close());
+    let mcpDiagnostics = "";
+    transport.stderr!.on("data", (chunk: Buffer) => {
+      mcpDiagnostics += chunk.toString();
+    });
     await client.connect(transport);
+    // An unsolicited response produces a real diagnostic without ending the session.
+    await transport.send({
+      jsonrpc: "2.0",
+      id: "unexpected-response",
+      result: {},
+    });
     assert.deepEqual(
       (await client.listTools()).tools.map((tool) => tool.name),
       ["listRuns"],
     );
+    const publicResults: string[] = [];
     const list = async () => {
       const result = await client.callTool({ name: "listRuns", arguments: {} });
       assert.equal(result.isError, undefined);
+      publicResults.push(JSON.stringify(result));
       return (result.structuredContent as { runs: LiveRun[] }).runs;
     };
     let runs: LiveRun[] = [];
@@ -136,25 +150,79 @@ await test(
       port: number;
       version: number;
     };
-    if (process.platform === "win32") {
-      // Check the actual Windows access rules, not chmod's emulated mode bits.
-      const acl = execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "$acl = Get-Acl -LiteralPath $env:RUNNER_TEST_RECORD; $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; if (@($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -ne $sid }).Count -ne 0) { exit 1 }; if ($acl.Access.Count -eq 0) { exit 1 }",
-        ],
-        { env: { ...env, RUNNER_TEST_RECORD: path }, encoding: "utf8" },
-      );
-      assert.equal(acl.trim(), "");
-    } else {
-      assert.equal((await stat(path)).mode & 0o077, 0);
-      assert.equal(
-        (await stat(join(registry, first.run.runId))).mode & 0o077,
-        0,
-      );
+    const secondPath = join(registry, second.run.runId, "connection.json");
+    const secondRecord = JSON.parse(await readFile(secondPath, "utf8")) as {
+      token: string;
+    };
+    const protectedPaths = [
+      join(home, ".issue-runner"),
+      registry,
+      join(registry, first.run.runId),
+      path,
+      join(registry, second.run.runId),
+      secondPath,
+    ];
+    for (const protectedPath of protectedPaths) {
+      if (process.platform === "win32") {
+        // Verify owner and every access rule independently of the registry's implementation.
+        execFileSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$acl = Get-Acl -LiteralPath $env:RUNNER_TEST_RECORD; $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $sid) { exit 1 }; if (@($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -ne $sid }).Count -ne 0) { exit 1 }; if ($acl.Access.Count -eq 0) { exit 1 }",
+          ],
+          { env: { ...env, RUNNER_TEST_RECORD: protectedPath } },
+        );
+      } else {
+        const info = await stat(protectedPath);
+        assert.equal(info.uid, process.getuid?.());
+        assert.equal(info.mode & 0o077, 0);
+      }
+    }
+    const withInsecureAccess = async (
+      target: string,
+      expectedMode: number,
+      action: () => Promise<void>,
+    ) => {
+      if (process.platform === "win32")
+        execFileSync("icacls.exe", [target, "/grant", "*S-1-1-0:(M)"]);
+      else await chmod(target, expectedMode | 0o077);
+      try {
+        await action();
+      } finally {
+        if (process.platform === "win32")
+          execFileSync("icacls.exe", [target, "/remove:g", "*S-1-1-0"]);
+        else await chmod(target, expectedMode);
+      }
+    };
+    for (const [target, mode] of [
+      [path, 0o600],
+      [join(registry, first.run.runId), 0o700],
+    ] as const) {
+      await withInsecureAccess(target, mode, async () => {
+        assert.deepEqual(
+          (await list()).map(({ run }) => run.runId),
+          [second.run.runId],
+        );
+      });
+      assert.equal((await list()).length, 2);
+    }
+    for (const target of [registry, join(home, ".issue-runner")]) {
+      await withInsecureAccess(target, 0o700, async () => {
+        assert.deepEqual(await list(), []);
+        const rejected = spawnSync(
+          process.execPath,
+          [platform, "run", "--project", "second-project", "--issue", "7"],
+          { cwd: b.root, env, encoding: "utf8", input: "", timeout: 20000 },
+        );
+        assert.ifError(rejected.error);
+        assert.equal(rejected.status, 1);
+        assert.match(rejected.stdout, /Could not register live Run securely/u);
+        assert.equal((await readdir(registry)).length, 2);
+      });
+      assert.equal((await list()).length, 2);
     }
     const endpoint = `http://127.0.0.1:${record.port}/runs/${record.runId}`;
     const headers = {
@@ -187,7 +255,9 @@ await test(
       ).status,
       404,
     );
-    assert.equal((await fetch(endpoint, { headers })).status, 200);
+    const authorized = await fetch(endpoint, { headers });
+    assert.equal(authorized.status, 200);
+    publicResults.push(await authorized.text());
     const invalid = join(registry, randomUUID());
     await mkdir(invalid, { mode: 0o700 });
     await writeFile(
@@ -200,10 +270,22 @@ await test(
       { mode: 0o600 },
     );
     assert.equal((await list()).length, 2);
-    assert.ok(!JSON.stringify(runs).includes(record.token));
-    assert.ok(
-      launches.every((launch) => !launch.output().includes(record.token)),
+    // Resume the audit-creation Pause to produce actual workflow audit evidence for Run A.
+    assert.match(launches[0]!.output(), /Audit write failed/u);
+    await unlink(join(a.directory, "logs"));
+    launches[0]!.child.stdin.write("\n");
+    for (
+      let i = 0;
+      i < 100 && !launches[0]!.output().includes("Branch unavailable");
+      i++
+    )
+      await delay(50);
+    assert.match(launches[0]!.output(), /Branch unavailable/u);
+    const resumed = (await list()).find(
+      ({ run }) => run.repository === "owner/first",
     );
+    assert.equal(resumed?.run.runId, first.run.runId);
+    assert.equal(resumed?.state, "paused");
     launches[0]!.child.stdin.end("q\n");
     assert.equal(await launches[0]!.exited, 1);
     // Simulate an unclean exit leaving an otherwise well-formed stale record.
@@ -214,24 +296,66 @@ await test(
       remaining.map(({ run }) => run.runId),
       [second.run.runId],
     );
-    const secondRecord = JSON.parse(
-      await readFile(
-        join(registry, second.run.runId, "connection.json"),
-        "utf8",
-      ),
-    ) as { token: string };
     launches[1]!.child.stdin.end("q\n");
     assert.equal(await launches[1]!.exited, 1);
     assert.deepEqual(await list(), []);
-    assert.ok(!JSON.stringify(runs).includes(secondRecord.token));
-    assert.ok(
-      launches.every((launch) => !launch.output().includes(secondRecord.token)),
-    );
-    const secondLog = join(secondDirectory, "logs");
-    for (const log of await readdir(secondLog)) {
-      assert.ok(
-        !(await readFile(join(secondLog, log), "utf8")).includes(record.token),
-      );
+    await client.close();
+    assert.match(mcpDiagnostics, /Issue Runner MCP protocol error/u);
+    const audits: string[] = [];
+    for (const [directory, expectedId] of [
+      [a.directory, first.run.runId],
+      [secondDirectory, second.run.runId],
+    ] as const) {
+      const logDirectory = join(directory, "logs");
+      const files = await readdir(logDirectory);
+      assert.ok(files.length > 0);
+      for (const log of files) {
+        const audit = await readFile(join(logDirectory, log), "utf8");
+        assert.ok(audit.trim(), "Expected actual audit records");
+        for (const line of audit.trim().split("\n"))
+          assert.equal(
+            (JSON.parse(line) as { runId: string }).runId,
+            expectedId,
+          );
+        audits.push(audit);
+      }
+    }
+    for (const token of [record.token, secondRecord.token]) {
+      for (const evidence of [
+        ...publicResults,
+        ...audits,
+        ...launches.map((launch) => launch.output()),
+        mcpDiagnostics,
+      ])
+        assert.ok(
+          !evidence.includes(token),
+          "Registry credential leaked into public output or audit evidence",
+        );
     }
   },
 );
+
+await test("MCP rejects trailing CLI arguments without starting protocol or Adapter", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "runner-mcp-invalid-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  for (const trailing of [
+    ["--unknown"],
+    ["extra"],
+    ["--project", "demo"],
+    ["--help"],
+  ]) {
+    const result = spawnSync(process.execPath, [platform, "mcp", ...trailing], {
+      cwd: home,
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+      encoding: "utf8",
+      input: "",
+      timeout: 10000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /Startup failed: usage: generic-terminal mcp/u);
+    assert.ok(!result.stderr.includes("MCP must not create an Adapter"));
+    assert.deepEqual(await readdir(home), []);
+  }
+});

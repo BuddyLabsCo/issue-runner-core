@@ -1,5 +1,4 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { execFile } from "node:child_process";
 import {
   lstat,
   mkdir,
@@ -11,7 +10,7 @@ import {
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
+import { verifyWindowsRegistryPaths } from "./windows-registry-access.ts";
 import type { LiveRun, RunSelection } from "../adapter.ts";
 
 const version = 1;
@@ -34,29 +33,44 @@ async function privatePath(
   const info = await lstat(path);
   return (
     (directory ? info.isDirectory() : info.isFile()) &&
-    (process.platform === "win32" ||
-      (info.uid === process.getuid?.() && (info.mode & modeMask) === 0))
+    info.uid === process.getuid?.() &&
+    (info.mode & modeMask) === 0
   );
 }
 
-async function restrictWindowsDirectory(path: string): Promise<void> {
-  // Node's chmod does not restrict Windows ACLs. Remove inherited grants before writing secrets.
-  const exec = promisify(execFile);
-  const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
-  const { stdout } = await exec(join(system, "whoami.exe"), [
-    "/user",
-    "/fo",
-    "csv",
-    "/nh",
-  ]);
-  const sid = /S-\d+(?:-\d+)+/u.exec(stdout)?.[0];
-  if (!sid) throw new Error("Cannot identify registry owner");
-  await exec(join(system, "icacls.exe"), [
-    path,
-    "/inheritance:r",
-    "/grant:r",
-    `*${sid}:(OI)(CI)F`,
-  ]);
+async function verifyRegistry(root: string, create: boolean): Promise<void> {
+  if (process.platform === "win32") {
+    await verifyWindowsRegistryPaths([
+      { path: dirname(root), directory: true, parent: true, create },
+      { path: root, directory: true, create },
+    ]);
+    return;
+  }
+  if (create) await mkdir(root, { recursive: true, mode: 0o700 });
+  if (
+    !(await privatePath(dirname(root), true, 0o022)) ||
+    !(await privatePath(root, true))
+  )
+    throw new Error("Unsafe registry directory");
+}
+
+async function verifyConnectionPaths(
+  directory: string,
+  file: string,
+  protect = false,
+): Promise<void> {
+  if (process.platform === "win32") {
+    await verifyWindowsRegistryPaths([
+      { path: directory, directory: true, protect },
+      { path: file, directory: false, protect },
+    ]);
+    return;
+  }
+  if (
+    !(await privatePath(directory, true)) ||
+    !(await privatePath(file, false))
+  )
+    throw new Error("Unsafe registry record");
 }
 
 export async function registerLiveRun(
@@ -101,15 +115,12 @@ export async function registerLiveRun(
     if (created) await rm(directory, { recursive: true, force: true });
   };
   try {
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    if (
-      !(await privatePath(dirname(root), true, 0o022)) ||
-      !(await privatePath(root, true))
-    )
-      throw new Error("Unsafe registry directory");
+    await verifyRegistry(root, true);
     await mkdir(directory, { mode: 0o700 });
     created = true;
-    if (process.platform === "win32") await restrictWindowsDirectory(directory);
+    const file = join(directory, "connection.json");
+    await writeFile(file, "", { mode: 0o600, flag: "wx" });
+    await verifyConnectionPaths(directory, file, true);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
@@ -126,11 +137,7 @@ export async function registerLiveRun(
       port: address.port,
       token,
     };
-    await writeFile(
-      join(directory, "connection.json"),
-      JSON.stringify(connection),
-      { mode: 0o600, flag: "wx" },
-    );
+    await writeFile(file, JSON.stringify(connection), { flag: "r+" });
     return close;
   } catch {
     await close().catch(() => undefined);
@@ -147,11 +154,7 @@ async function discover(
   try {
     const directory = join(root, runId);
     const file = join(directory, "connection.json");
-    if (
-      !(await privatePath(directory, true)) ||
-      !(await privatePath(file, false))
-    )
-      return;
+    await verifyConnectionPaths(directory, file);
     const record = JSON.parse(
       await readFile(file, "utf8"),
     ) as Partial<Connection>;
@@ -235,11 +238,7 @@ async function discover(
 export async function listLiveRuns(): Promise<LiveRun[]> {
   const root = registry();
   try {
-    if (
-      !(await privatePath(dirname(root), true, 0o022)) ||
-      !(await privatePath(root, true))
-    )
-      return [];
+    await verifyRegistry(root, false);
     const entries = await readdir(root);
     const runs = await Promise.all(
       entries.map((entry) => discover(root, entry)),

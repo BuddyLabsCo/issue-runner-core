@@ -1,7 +1,5 @@
 import { runCli } from "../../src/cli-entry.ts";
-import { executeCli } from "../../src/cli.ts";
-import { registerLiveRun } from "../../src/adapters/run-registry.ts";
-import { TerminalOperator } from "../../src/adapters/terminal.ts";
+import { launchCli } from "../../src/cli.ts";
 import { createCliDependencies } from "../support/cli-dependencies.ts";
 
 const args = process.argv.slice(2);
@@ -17,10 +15,9 @@ if (args[0] === "mcp") {
     },
   });
 } else {
-  const result = await executeCli(args, {
-    ...fixture,
-    operator: new TerminalOperator(),
-    registerRun: registerLiveRun,
+  await launchCli(fixture, {
+    clock: fixture.clock,
+    gitWorkspace: fixture.gitWorkspace,
     tracker: {
       ...fixture.tracker,
       getTicket: () => Promise.reject(new Error("Issue unavailable")),
@@ -31,5 +28,4 @@ if (args[0] === "mcp") {
         Promise.reject(new Error("Branch unavailable")),
     },
   });
-  process.exitCode = result.exitCode;
 }

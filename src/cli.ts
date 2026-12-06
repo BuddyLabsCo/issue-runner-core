@@ -6,6 +6,9 @@ import { initializeProject, loadProject } from "./config.ts";
 import { AuditLog } from "./audit.ts";
 import { GitHubTracker } from "./adapters/github-tracker.ts";
 import { GitHubCodeHost } from "./adapters/github-code-host.ts";
+import { runMcp } from "./adapters/mcp.ts";
+import { registerLiveRun } from "./adapters/run-registry.ts";
+import { TerminalOperator } from "./adapters/terminal.ts";
 import { LocalGitWorkspace } from "./adapters/git-workspace.ts";
 import {
   adapterContractVersion,
@@ -46,6 +49,43 @@ export interface CliDependencies extends CliOptions {
   signal?: AbortSignal;
   registerRun?(getRun: () => LiveRun): Promise<() => Promise<void>>;
   onPauseControl?(control: TerminalConfirmations): void;
+}
+
+export async function launchCli(
+  options: CliOptions,
+  workflow: Pick<
+    CliDependencies,
+    "tracker" | "codeHost" | "gitWorkspace" | "clock"
+  > = {},
+): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "mcp") {
+    if (argv.length !== 1) {
+      console.error(`Startup failed: usage: ${options.commandName} mcp`);
+      process.exitCode = 1;
+      return;
+    }
+    await runMcp();
+    return;
+  }
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once("SIGINT", cancel);
+  process.once("SIGTERM", cancel);
+  try {
+    const result = await executeCli(argv, {
+      ...options,
+      ...workflow,
+      launchDirectory: process.cwd(),
+      operator: new TerminalOperator(controller.signal),
+      signal: controller.signal,
+      registerRun: registerLiveRun,
+    });
+    process.exitCode = result.exitCode;
+  } finally {
+    process.removeListener("SIGINT", cancel);
+    process.removeListener("SIGTERM", cancel);
+  }
 }
 
 export interface CliResult {
