@@ -16,6 +16,7 @@ import { readHandoff } from "./handoff.ts";
 import { probeReference, probeSession } from "./probe.ts";
 import type { ReadOperation } from "../run/discovery.ts";
 import {
+  isCurrentProbePath,
   isNativeSessionReference,
   nativeSession,
   pendingProbe,
@@ -213,26 +214,31 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     // Reconcile an already published Probe before opening another Session.
     if (!expected && pendingProbe(stage)) {
       const file = stage.probe!.path;
+      const probeName = repairRole ? `${name} Probe` : "Probe";
       let observed;
       try {
         if (
-          path.dirname(file) !== path.join(loaded.directory, "handoffs") ||
-          !path
-            .basename(file)
-            .startsWith(`${progress.ticket}-${purpose}-probe-`) ||
-          stage.superseded.includes(file)
+          !isCurrentProbePath(
+            file,
+            loaded.directory,
+            progress.ticket,
+            purpose,
+            stage.superseded,
+          )
         )
           throw new Error("Probe is not the current owned pre-Assignment path");
         observed = await readHandoff(file);
       } catch (cause) {
-        throw new Error("unable to recover: invalid native Probe", { cause });
+        throw new Error(`unable to recover: invalid native ${probeName}`, {
+          cause,
+        });
       }
       if (observed) {
         let ref: unknown;
         try {
           ref = probeReference(observed.text);
         } catch (error) {
-          throw new Error("unable to recover: invalid native Probe", {
+          throw new Error(`unable to recover: invalid native ${probeName}`, {
             cause: error,
           });
         }
@@ -241,6 +247,8 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         await persist();
       }
     }
+    if (repairRole && stage.probe && !sessionid())
+      throw new Error(`unable to recover: missing native ${name} identity`);
     if (!sessionid()) {
       await open();
     }

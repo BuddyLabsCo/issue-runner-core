@@ -95,6 +95,14 @@ for (const kind of ["ci", "conflict"] as const) {
       const result = await fixture.run();
       assert.equal(result.summary.outcome, "cancelled");
       assert.ok(fixture.dependencies.messages.includes("unable to recover"));
+      const name = kind === "ci" ? "CI" : "Conflict";
+      assert.ok(
+        fixture.dependencies.messages.includes(
+          probe === "missing"
+            ? `unable to recover: missing native ${name} repair identity`
+            : `unable to recover: invalid native ${name} repair Probe`,
+        ),
+      );
       assert.equal(fixture.state.submissions.length, submissions);
       assert.equal(fixture.repairs.tasks.length, 0);
       assert.equal(fixture.publicationState.pushes, 1);

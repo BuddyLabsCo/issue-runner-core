@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { AgentConfig, LoadedProject } from "../config.ts";
 import type {
   ImplementationProgress,
@@ -128,6 +129,22 @@ export function pendingProbe(stage: Partial<StageProgress<unknown>>): boolean {
     stage.result === undefined &&
     stage.assignmentId === undefined &&
     stage.pendingPrompt === undefined
+  );
+}
+
+export function isCurrentProbePath(
+  file: unknown,
+  directory: string,
+  ticket: number,
+  purpose: string,
+  superseded: readonly string[],
+): file is string {
+  return (
+    nonempty(file) &&
+    path.isAbsolute(file) &&
+    path.dirname(file) === path.join(directory, "handoffs") &&
+    path.basename(file).startsWith(`${ticket}-${purpose}-probe-`) &&
+    !superseded.includes(file)
   );
 }
 

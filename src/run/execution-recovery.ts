@@ -15,6 +15,7 @@ import {
   readHandoff,
 } from "../agent/handoff.ts";
 import {
+  isCurrentProbePath,
   pendingProbe,
   validateNativeSessions,
 } from "../agent/native-identity.ts";
@@ -276,11 +277,13 @@ export async function restoreExecution(input: {
         !Array.isArray(saved.superseded) ||
         !saved.superseded.every(owned) ||
         (restored.probe !== undefined &&
-          (!owned(restored.probe.path) ||
-            !path
-              .basename(restored.probe.path)
-              .startsWith(`${number}-${purpose}-probe-`) ||
-            restored.superseded.includes(restored.probe.path)))
+          !isCurrentProbePath(
+            restored.probe.path,
+            loaded.directory,
+            number,
+            purpose,
+            restored.superseded,
+          ))
       )
         throw new Error(
           "unable to recover: missing native implementation context",
@@ -326,8 +329,6 @@ export async function restoreExecution(input: {
           saved.ownership_id !== ownershipId ||
           saved.reviews !== undefined ||
           saved.noChange !== undefined ||
-          !restored.superseded.every(owned) ||
-          (restored.probe !== undefined && !owned(restored.probe.path)) ||
           (restored.invocation !== undefined &&
             (!nonempty(restored.invocation.invocation_id) ||
               !owned(restored.invocation.path))) ||

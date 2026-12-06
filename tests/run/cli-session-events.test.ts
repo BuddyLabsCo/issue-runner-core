@@ -149,7 +149,7 @@ for (const readiness of [
   "before acknowledgement",
 ] as const) {
   await test(
-    `Handoff observation with ${readiness} readiness ignores idle and revoked callbacks`,
+    `Handoff observation with ${readiness} readiness checks current evidence`,
     { timeout: 10_000 },
     async (t) => {
       const fixture = await implementationRun(t);
@@ -168,19 +168,37 @@ for (const readiness of [
       const taskEntered = deferred<void>();
       const taskAck = deferred<void>();
       const taskRead = deferred<void>();
+      const taskReadEntered = deferred<void>();
+      const releaseTaskRead = deferred<void>();
+      let taskReads = 0;
+      let activeTaskReads = 0;
+      let maxTaskReads = 0;
       let probePath: string | undefined;
       const originalRead = fs.readFile.bind(fs);
       t.mock.method(
         fs,
         "readFile",
         async (...args: Parameters<typeof fs.readFile>) => {
+          if (
+            readiness === "before acknowledgement" &&
+            fixture.state.expectedPath &&
+            args[0] === fixture.state.expectedPath
+          ) {
+            const attempt = ++taskReads;
+            maxTaskReads = Math.max(maxTaskReads, ++activeTaskReads);
+            try {
+              const result = await originalRead(...args);
+              if (attempt === 1) {
+                taskReadEntered.resolve();
+                await releaseTaskRead.promise;
+              } else if (attempt === 2) taskRead.resolve();
+              return result;
+            } finally {
+              activeTaskReads--;
+            }
+          }
           const result = await originalRead(...args);
           if (args[0] === probePath) probeRead.resolve();
-          if (
-            args[0] === fixture.state.expectedPath &&
-            fixture.state.expectedPath
-          )
-            taskRead.resolve();
           return result;
         },
       );
@@ -243,20 +261,32 @@ for (const readiness of [
       await (readiness === "before acknowledgement"
         ? taskEntered.promise
         : waiting.promise);
-      await task(fixture.state.expectedPath);
       if (readiness === "before acknowledgement") {
+        await writeFile(fixture.state.expectedPath, "{}");
         callback({ type: "input_ready" });
-        await taskRead.promise;
+        await taskReadEntered.promise;
+        for (let event = 0; event < 20; event++)
+          callback({ type: "input_ready" });
+        releaseTaskRead.resolve();
+        await taskRead.promise; // One pending recheck while acknowledgement is withheld.
         assert.equal((await fixture.snapshot()).result, undefined);
+        await task(fixture.state.expectedPath); // Replace the invalid publication before ack.
         taskAck.resolve();
-      } else if (readiness === "reported") {
-        callback({ type: "input_ready" });
-        callback({ type: "input_ready" });
-      } else ready.resolve();
+      } else {
+        await task(fixture.state.expectedPath);
+        if (readiness === "reported") {
+          callback({ type: "input_ready" });
+          callback({ type: "input_ready" });
+        } else ready.resolve();
+      }
       const result = await running;
       ready.resolve();
       assert.match(result.summary.tickets![0]!.detail, /CI-ready/);
       assert.equal(messages.length, 2);
+      if (readiness === "before acknowledgement") {
+        assert.equal(maxTaskReads, 1);
+        assert.equal(taskReads, 3, "two early reads and fresh acceptance");
+      }
       assert.match(
         messages[1]!.text,
         /Project instructions\nSecond line\nThird line/,

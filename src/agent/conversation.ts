@@ -128,6 +128,8 @@ export class NativeConversation {
   private queue = Promise.resolve();
   private activeHandoff?: string;
   private observation?: Promise<Awaited<ReturnType<typeof readHandoff>>>;
+  private recheckPending = false;
+  private foregroundReadWaiting = false;
   private readiness = new AbortController();
   private unsubscribe?: () => Promise<void>;
 
@@ -184,8 +186,9 @@ export class NativeConversation {
                 );
               else if (event.type === "input_ready" && this.activeHandoff) {
                 // Read independently of the submission acknowledgement.
-                this.observation = readHandoff(this.activeHandoff);
-                void this.observation.catch(() => undefined);
+                if (this.observation || this.foregroundReadWaiting)
+                  this.recheckPending = true;
+                else void this.startHandoffRead(this.activeHandoff);
                 this.readiness.abort();
               }
             },
@@ -247,15 +250,34 @@ export class NativeConversation {
     }
   }
 
-  async readAssignmentHandoff(file: string) {
-    const observation =
-      this.activeHandoff === file ? this.observation : undefined;
-    if (observation) {
+  private startHandoffRead(file: string) {
+    this.recheckPending = false;
+    const observation = readHandoff(file);
+    this.observation = observation;
+    const finished = () => {
       delete this.observation;
-      const observed = await observation;
-      if (observed !== undefined) return observed;
+      if (
+        this.recheckPending &&
+        !this.foregroundReadWaiting &&
+        !this.signal.aborted &&
+        this.activeHandoff
+      )
+        void this.startHandoffRead(this.activeHandoff);
+    };
+    void observation.then(finished, finished);
+    return observation;
+  }
+
+  async readAssignmentHandoff(file: string) {
+    this.foregroundReadWaiting = true;
+    try {
+      while (this.observation) await this.observation.catch(() => undefined);
+      // A publication may have changed while submission was outstanding.
+      this.check();
+      return this.startHandoffRead(file);
+    } finally {
+      this.foregroundReadWaiting = false;
     }
-    return readHandoff(file);
   }
 
   submit(
@@ -266,7 +288,7 @@ export class NativeConversation {
     const next = this.queue.then(async () => {
       this.check();
       this.activeHandoff = handoffPath;
-      delete this.observation;
+      this.recheckPending = false;
       this.readiness = new AbortController();
       await this.adapter.sendMessage(this.opened!.handle, {
         messageId: randomUUID(),
@@ -288,7 +310,7 @@ export class NativeConversation {
 
   settleAssignment() {
     delete this.activeHandoff;
-    delete this.observation;
+    this.recheckPending = false;
     this.readiness = new AbortController();
   }
 
