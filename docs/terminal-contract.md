@@ -278,8 +278,9 @@ export type CoreNotification =
 ```
 
 - Adapter decides when to wake the Supervisor. The Supervisor queries full progress and final results through MCP.
-- Core publishes state before notifying; abnormal exits may leave no live Run.
-- Core starts callbacks in order without waiting. Return promptly. Core does not retry failures and waits at most 2 seconds for deliveries on exit.
+- Core updates RunStatus before emitting notifications. Abnormal exits may leave no live Run.
+- Core invokes callbacks in emission order without waiting for delivery. Adapter callbacks must return promptly; Core does not retry failures.
+- Only abnormal exits allow a bounded wait for the error notification. Normal exits do not wait for notification delivery.
 - CLI displays actionable errors, Pause prompts, and control results.
 
 ## Configuration
