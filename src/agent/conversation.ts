@@ -11,8 +11,11 @@ import type {
 import { boundedOperation } from "../run/operations.ts";
 
 // A single registry covers every Issue and manual takeover in the Run.
-export function ownSessions(adapter: PlatformAdapter): PlatformAdapter {
-  const live = new Set<SessionHandle>();
+export function ownSessions(adapter: PlatformAdapter) {
+  const live = new Map<
+    SessionHandle,
+    { closing?: Promise<void>; revoked: boolean }
+  >();
   const open = (
     options: SessionOptions,
     action: () => Promise<OpenedSession>,
@@ -27,7 +30,7 @@ export function ownSessions(adapter: PlatformAdapter): PlatformAdapter {
           live.has(session.handle)
         )
           throw new Error("Invalid or duplicate owned Session handle");
-        live.add(session.handle);
+        live.set(session.handle, { revoked: false });
         return session;
       },
       "Agent Session launch is uncertain",
@@ -39,21 +42,36 @@ export function ownSessions(adapter: PlatformAdapter): PlatformAdapter {
     resumeSession: (options) =>
       open(options, () => adapter.resumeSession(options)),
     sendMessage(handle, message) {
-      if (!live.has(handle)) throw new Error("Unknown owned Session");
+      const state = live.get(handle);
+      if (!state || state.revoked)
+        throw new Error("Unknown or revoked owned Session");
       return adapter.sendMessage(handle, message);
     },
-    async closeSession(handle) {
-      if (!live.has(handle)) throw new Error("Unknown owned Session");
-      await adapter.closeSession(handle);
-      live.delete(handle);
+    async closeSession(handle: SessionHandle, signal?: AbortSignal) {
+      const state = live.get(handle);
+      if (!state) throw new Error("Unknown owned Session");
+      state.revoked = true;
+      // A timed-out caller must not release ownership before closure is acknowledged.
+      await boundedOperation(
+        () =>
+          (state.closing ??= Promise.resolve()
+            .then(() => adapter.closeSession(handle))
+            .catch((error: unknown) => {
+              delete state.closing;
+              throw error;
+            })),
+        "Session cleanup is unresolved",
+        signal,
+      );
+      if (live.get(handle) === state) live.delete(handle);
     },
     dispose: () => adapter.dispose(),
-  };
+  } satisfies PlatformAdapter;
 }
 
 export class NativeConversation {
   private readonly controller = new AbortController();
-  private readonly signal: AbortSignal;
+  readonly signal: AbortSignal;
   private opened?: OpenedSession;
   private queue = Promise.resolve();
 

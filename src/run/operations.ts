@@ -93,8 +93,8 @@ export function scopeOperator(
     ...(scope === undefined ? {} : { skipScope: scope }),
     ...(operator.intervene ? { intervene: () => operator.intervene!() } : {}),
     write: (message) => operator.write(message),
-    pause: (message, signal, origin) =>
-      operator.pause(message, signal, origin ?? identity()),
+    pause: (message, signal, origin, allowsSkip) =>
+      operator.pause(message, signal, origin ?? identity(), allowsSkip),
   };
 }
 
@@ -125,7 +125,7 @@ export function serializeOperator(
       return action();
     },
     write: (message) => operator.write(message),
-    async pause(message, requestSignal, identity) {
+    async pause(message, requestSignal, identity, allowsSkip = true) {
       const release = intervene();
       try {
         const response = await confirmations.request({
@@ -135,7 +135,9 @@ export function serializeOperator(
               ? message
               : `[Operator Pause] ${identity}: ${message}`,
           accepts: (response) =>
-            response === "" || response === "s" || response === "q",
+            response === "" ||
+            (allowsSkip && response === "s") ||
+            response === "q",
           ...(requestSignal ? { signal: requestSignal } : {}),
         });
         if (response === "q" || response === null)

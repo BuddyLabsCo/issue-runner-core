@@ -19,7 +19,6 @@ import { ownSessions } from "../agent/conversation.ts";
 import type { AuditLog } from "../audit.ts";
 import type { ImplementationProgress } from "../recovery.ts";
 import {
-  boundedOperation,
   cancellableSleep,
   externalRead,
   serializeOperator,
@@ -173,7 +172,8 @@ async function executeProject(
     confirmations,
     clock: {
       now: () => clock.now(),
-      sleep: (ms) => cancellableSleep(clock, ms, signal),
+      sleep: (ms, waitSignal = signal) =>
+        cancellableSleep(clock, ms, waitSignal),
     },
     git: {
       cleanupWorktree: (input) =>
@@ -202,13 +202,7 @@ async function executeProject(
       sendMessage: (handle, message) =>
         operator.advance(() => adapter.sendMessage(handle, message)),
       closeSession: (handle) =>
-        operator.advance(() =>
-          boundedOperation(
-            () => adapter.closeSession(handle),
-            "Session cleanup is unresolved",
-            signal,
-          ),
-        ),
+        operator.advance(() => adapter.closeSession(handle, signal)),
       dispose: () => adapter.dispose(),
     },
   };

@@ -145,7 +145,7 @@ export async function reopenPrimaryTab(
               return file;
             },
             submit: (action) => action(),
-            sleep: () => context.clock.sleep(250),
+            sleep: () => context.clock.sleep(250, conversation.signal),
             rejected: (file, reason) =>
               context.operator.write(
                 `Invalid manual Probe: ${reason}; retained handoff=${file}`,
@@ -159,24 +159,26 @@ export async function reopenPrimaryTab(
   } catch (error) {
     conversation.revoke();
     const reason = error instanceof Error ? error.message : String(error);
-    await audit("failed", reason);
     context.operator.write(`Unable to reopen ${role} tab: ${reason}`);
     try {
-      // Never close a handle that did not transfer to this conversation.
-      await boundedOperation(
-        () => conversation.close(),
-        "Rejected manual Session cleanup",
-      );
-    } catch (error) {
-      context.operator.write(
-        `Rejected manual Session retained: ${String(error)}`,
-      );
-      await audit("failed", String(error));
+      await audit("failed", reason);
+    } finally {
+      try {
+        // Never close a handle that did not transfer to this conversation.
+        await conversation.close();
+      } catch (error) {
+        context.operator.write(
+          `Rejected manual Session retained: ${String(error)}`,
+        );
+        await audit("failed", String(error));
+      }
     }
     if (!context.signal?.aborted) {
       const response = await context.operator.pause(
         "Manual takeover failed. Enter to retain the PR and Worktree without takeover, or q to exit Runner. No Session will be reopened automatically.",
         context.signal,
+        undefined,
+        false,
       );
       if (response === "q" || response === null)
         throw new OperatorCancelled("operator cancelled");
