@@ -110,6 +110,9 @@ export function scopeOperator(
   return {
     ...(scope === undefined ? {} : { skipScope: scope }),
     pauseScope,
+    ...(operator.admissionRevision
+      ? { admissionRevision: () => operator.admissionRevision!() }
+      : {}),
     ...(references ? { pauseReferences: references } : {}),
     ...(operator.intervene ? { intervene: () => operator.intervene!() } : {}),
     ...(operator.advance
@@ -180,14 +183,15 @@ export function serializeOperator(
   return {
     intervene,
     advance,
+    admissionRevision: () => confirmations.admissionRevision,
     write: (message) => operator.write(message),
     async pause(message, requestSignal, identity, allowsSkip = false, details) {
       const scope = details?.scope ?? { kind: "run" };
-      const legal: PauseAction[] =
-        details?.operation === "submit_text"
-          ? ["continue", "retry", "cancel"]
-          : [details?.action ?? "retry", "cancel"];
-      if (allowsSkip && scope.kind === "issue") legal.splice(1, 0, "skip");
+      const legal: PauseAction[] = [
+        ...(details?.allowedActions ?? [details?.action ?? "retry", "cancel"]),
+      ];
+      if (!details?.allowedActions && allowsSkip && scope.kind === "issue")
+        legal.splice(1, 0, "skip");
       const operation = details?.operation ?? "workflow_intervention";
       try {
         const response = await confirmations.open(

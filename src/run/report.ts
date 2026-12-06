@@ -133,6 +133,9 @@ export function reportRetained(context: RunSetup, summary: RunSummary): void {
       snapshot,
       `${snapshot}.tmp`,
       ...resources.map((resource) => resource.worktree),
+      ...(progress?.manualProbe
+        ? [progress.manualProbe.path, `${progress.manualProbe.path}.tmp`]
+        : []),
       ...stages.flatMap((stage) =>
         [
           stage?.probe?.path,

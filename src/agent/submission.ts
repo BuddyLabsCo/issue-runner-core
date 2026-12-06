@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { SubmissionProgress, UncertainSubmission } from "../recovery.ts";
+import type { AssignmentSubmission, SubmissionProgress } from "../recovery.ts";
 import type { WorkScope } from "../adapter.ts";
 import type { OperatorIO } from "../run/contracts.ts";
-import { OperatorCancelled, sanitizePauseText } from "../run/operations.ts";
+import {
+  OperatorCancelled,
+  TicketSkipped,
+  sanitizePauseText,
+} from "../run/operations.ts";
 import type { NativeConversation } from "./conversation.ts";
 
 export function assignmentSubmission(input: {
@@ -14,41 +18,36 @@ export function assignmentSubmission(input: {
   submit: (action: () => Promise<void>) => Promise<void>;
   recheck: () => Promise<boolean>;
   prepareRetry: () => Promise<boolean>;
+  prepareAttempt?: () => void;
+  decisionSignal?: AbortSignal;
 }) {
   const { state, conversation, persist, operator } = input;
-  const send = async (
-    message: Omit<UncertainSubmission, "error" | "messageId">,
-    retry = false,
-  ) => {
+  const send = async (message: AssignmentSubmission, retry = false) => {
     conversation.check();
-    const messageId = randomUUID();
     let uncertain = false;
     try {
       await input.submit(async () => {
+        input.prepareAttempt?.();
+        const attempt = {
+          ...message,
+          messageId: randomUUID(),
+          error: "Submission acknowledgement not recorded",
+        };
+        state.uncertainSubmission = attempt;
+        await persist();
         try {
           await conversation.submit(
-            message.text,
-            message.assignmentId,
-            message.handoffPath,
-            messageId,
+            attempt,
             retry ? async () => !(await input.recheck()) : undefined,
           );
         } catch (error) {
-          conversation.check();
-          state.uncertainSubmission = {
-            ...message,
-            messageId,
-            error: sanitizePauseText(String(error)),
-          };
-          // Retain the failed submission before its audit acknowledgement or any Pause.
+          attempt.error = sanitizePauseText(String(error));
           await persist();
           uncertain = true;
           throw error;
         }
-        if (state.uncertainSubmission) {
-          delete state.uncertainSubmission;
-          await persist();
-        }
+        delete state.uncertainSubmission;
+        await persist();
       });
     } catch (error) {
       conversation.check();
@@ -57,6 +56,7 @@ export function assignmentSubmission(input: {
   };
   const resolve = async () => {
     while (state.uncertainSubmission) {
+      input.decisionSignal?.throwIfAborted();
       const pending = state.uncertainSubmission;
       const reason = `Agent message delivery is uncertain: ${pending.error}`;
       const response = await operator.pause(
@@ -66,6 +66,7 @@ export function assignmentSubmission(input: {
         false,
         {
           operation: "submit_text",
+          allowedActions: ["continue", "retry", "cancel"],
           scope: input.scope(pending.assignmentId),
           reason,
           references: {
@@ -85,7 +86,7 @@ export function assignmentSubmission(input: {
       }
       if (!(await input.prepareRetry())) {
         operator.write(
-          "Cannot retry without the exact native Session; retain the Handoff and resolve delivery before proceeding.",
+          "Cannot retry without the exact native Session and dispatch eligibility; retain the Handoff and resolve delivery before proceeding.",
         );
         continue;
       }
@@ -94,26 +95,39 @@ export function assignmentSubmission(input: {
         await persist();
         return;
       }
-      // Retain uncertainty until the newly authorized submission is acknowledged.
-      await send(
-        {
-          text: pending.text,
-          assignmentId: pending.assignmentId,
-          handoffPath: pending.handoffPath,
-        },
-        true,
-      );
+      const { text, assignmentId, handoffPath } = pending;
+      await send({ text, assignmentId, handoffPath }, true);
     }
   };
   return {
     resolve,
-    async submit(text: string, assignmentId: string, handoffPath: string) {
-      await send({
-        text: text.replace(/\r\n?/gu, "\n"),
-        assignmentId,
-        handoffPath,
-      });
+    async submit(message: AssignmentSubmission) {
+      await send({ ...message, text: message.text.replace(/\r\n?/gu, "\n") });
       await resolve();
     },
   };
+}
+
+export async function validateAssignmentHandoff<R>(
+  conversation: NativeConversation,
+  file: string,
+  accept: (text: string) => R | Promise<R>,
+): Promise<
+  | { kind: "missing" }
+  | { kind: "invalid"; error: unknown }
+  | { kind: "valid"; result: R }
+> {
+  const observed = await conversation.readAssignmentHandoff(file);
+  conversation.check();
+  if (!observed) return { kind: "missing" };
+  try {
+    const result = await accept(observed.text);
+    conversation.check();
+    return { kind: "valid", result };
+  } catch (error) {
+    conversation.check();
+    if (error instanceof OperatorCancelled || error instanceof TicketSkipped)
+      throw error;
+    return { kind: "invalid", error };
+  }
 }

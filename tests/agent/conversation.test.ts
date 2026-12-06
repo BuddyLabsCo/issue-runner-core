@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { tmpdir } from "node:os";
@@ -42,11 +43,12 @@ await test("a timed-out submission retains its per-Session queue position until 
     { start: "agent", resume: "agent {sessionref}" },
   );
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const first = conversation.submit(
-    "line one\r\nline two\r",
-    "assignment",
-    path.join(tmpdir(), "test-first.json"),
-  );
+  const first = conversation.submit({
+    text: "line one\nline two\n",
+    assignmentId: "assignment",
+    handoffPath: path.join(tmpdir(), "test-first.json"),
+    messageId: randomUUID(),
+  });
   const timedOut = assert.rejects(
     first,
     /message delivery is uncertain.*timed out/,
@@ -54,22 +56,24 @@ await test("a timed-out submission retains its per-Session queue position until 
   await entered.promise;
   t.mock.timers.tick(60_000);
   await timedOut;
-  const expired = conversation.submit(
-    "expired retry",
-    "assignment",
-    path.join(tmpdir(), "test-expired.json"),
-  );
+  const expired = conversation.submit({
+    text: "expired retry",
+    assignmentId: "assignment",
+    handoffPath: path.join(tmpdir(), "test-expired.json"),
+    messageId: randomUUID(),
+  });
   const expiredTimeout = assert.rejects(
     expired,
     /message delivery is uncertain.*timed out/,
   );
   t.mock.timers.tick(60_000);
   await expiredTimeout;
-  const second = conversation.submit(
-    "next",
-    "assignment",
-    path.join(tmpdir(), "test-next.json"),
-  );
+  const second = conversation.submit({
+    text: "next",
+    assignmentId: "assignment",
+    handoffPath: path.join(tmpdir(), "test-next.json"),
+    messageId: randomUUID(),
+  });
   await setImmediate();
   assert.deepEqual(
     messages.map((message) => message.text),

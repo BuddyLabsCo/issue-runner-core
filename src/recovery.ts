@@ -62,11 +62,14 @@ export interface ReviewResult {
   findings_file: string | null;
 }
 
-export interface UncertainSubmission {
-  messageId: string;
+export interface AssignmentSubmission {
   assignmentId: string;
   handoffPath: string;
   text: string;
+}
+
+export interface UncertainSubmission extends AssignmentSubmission {
+  messageId: string;
   error: string;
 }
 
@@ -74,12 +77,17 @@ export interface SubmissionProgress {
   uncertainSubmission?: UncertainSubmission;
 }
 
+export interface ProbeProgress extends SubmissionProgress {
+  path: string;
+  assignmentId?: string;
+}
+
 export interface StageProgress<R> extends SubmissionProgress {
   sessionid?: string;
   launchPending?: boolean;
   assignmentId?: string;
   resume?: string;
-  probe?: SubmissionProgress & { path: string; assignmentId?: string };
+  probe?: ProbeProgress;
   invocation?: Invocation;
   pendingPrompt?: string;
   result?: R;
@@ -124,6 +132,7 @@ export interface ImplementationProgress extends StageProgress<PRExecutionResult>
   checkpoint_version: typeof checkpointVersion;
   run_scope: RunScope;
   operations?: Record<string, OperationProgress>;
+  manualProbe?: ProbeProgress;
   reservation?: ReservationIdentity;
   purpose?: "documentation";
   noChangeClosure?: "pending" | "completed";

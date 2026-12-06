@@ -306,6 +306,7 @@ export async function restoreExecution(input: {
             "launchPending",
             "assignmentId",
             "uncertainSubmission",
+            "manualProbe",
             "resume",
             "result",
             "pr_title",
@@ -320,6 +321,27 @@ export async function restoreExecution(input: {
         throw new Error(
           "unable to recover: reserved checkpoint contains Agent or delivery progress",
         );
+      if (restored.manualProbe !== undefined) {
+        const probe = object(restored.manualProbe);
+        const pending =
+          probe.uncertainSubmission === undefined
+            ? undefined
+            : object(probe.uncertainSubmission);
+        if (
+          !restored.result ||
+          !owned(probe.path) ||
+          !path.basename(probe.path).startsWith(`${number}-manual-probe-`) ||
+          !probe.path.endsWith(".json") ||
+          !nonempty(probe.assignmentId) ||
+          (pending &&
+            (pending.assignmentId !== probe.assignmentId ||
+              pending.handoffPath !== probe.path ||
+              !nonempty(pending.messageId) ||
+              !nonempty(pending.text) ||
+              !nonempty(pending.error)))
+        )
+          throw new Error("unable to recover: invalid manual Probe checkpoint");
+      }
       if (restored.result !== undefined) {
         restored.result = parsePRExecution(JSON.stringify(restored.result));
         if (

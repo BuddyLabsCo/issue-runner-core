@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 import { executeCli } from "../../src/cli.ts";
 import { ciRepairRun } from "../support/ci-repair-run.ts";
 import test from "node:test";
-import type { AgentMessage } from "../../src/adapter.ts";
+import { setImmediate } from "node:timers/promises";
+import type { AgentEvent, AgentMessage } from "../../src/adapter.ts";
 import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
 import {
   committed,
@@ -31,6 +32,8 @@ for (const decision of [
       const messages: AgentMessage[] = [];
       const handles: object[] = [];
       const allMessages: AgentMessage[] = [];
+      const callbacks = new Map<object, (event: AgentEvent) => void>();
+      const resumes: { handle: object; reference: string }[] = [];
       const paused = deferred<void>();
       let control!: TerminalConfirmations;
       const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
@@ -40,6 +43,23 @@ for (const decision of [
         const base = await factory(...args);
         return {
           ...base,
+          async resumeSession(options) {
+            const opened = await base.resumeSession(options);
+            resumes.push({
+              handle: opened.handle,
+              reference: options.nativeSessionReference,
+            });
+            return opened;
+          },
+          async subscribeSessionEvents(
+            handle: object,
+            callback: (event: AgentEvent) => void,
+          ) {
+            callbacks.set(handle, callback);
+            return async () => {
+              callbacks.delete(handle);
+            };
+          },
           async sendMessage(handle, message) {
             allMessages.push(message);
             if (!message.text.startsWith("Implementation assignment\n"))
@@ -124,6 +144,14 @@ for (const decision of [
             assert.equal(messages[0]!.text, messages[1]!.text);
             assert.equal(messages[0]!.assignmentId, messages[1]!.assignmentId);
             assert.notEqual(messages[0]!.messageId, messages[1]!.messageId);
+            assert.deepEqual(
+              resumes.find(({ handle }) => handle === handles[1]),
+              {
+                handle: handles[1],
+                reference: saved.roles.implement!.sessionid,
+              },
+            );
+            assert.notEqual(handles[0], handles[1]);
           }
           assert.equal(
             (await fixture.snapshot()).assignmentId,
@@ -134,7 +162,11 @@ for (const decision of [
         if (decision === "late-result") {
           fixture.state.evidence.commits = committed().commits;
           await publish(saved.invocation!.path, committed());
+          callbacks.get(handles[0]!)!({ type: "input_ready" });
+          await setImmediate();
+          assert.equal(control.pauses[0]!.pauseId, first.pauseId);
           assert.equal(control.pauses.length, 1);
+          assert.equal(messages.length, 1);
         }
         if (decision === "continue") {
           fixture.state.onSleep = async (ms) => {
@@ -161,6 +193,9 @@ for (const decision of [
             /PAUSE_NOT_FOUND/,
           );
           assert.equal(messages.length, 2);
+          assert.notEqual(messages[0]!.messageId, messages[1]!.messageId);
+          assert.equal(messages[0]!.assignmentId, messages[1]!.assignmentId);
+          assert.equal(handles[0], handles[1]);
           await control.respondToPause(control.runId, second.pauseId, "cancel");
           assert.equal((await running).summary.outcome, "cancelled");
           assert.equal(messages.length, 2);
