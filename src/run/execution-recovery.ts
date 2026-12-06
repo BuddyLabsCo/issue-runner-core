@@ -305,6 +305,7 @@ export async function restoreExecution(input: {
             "sessionid",
             "launchPending",
             "assignmentId",
+            "uncertainSubmission",
             "resume",
             "result",
             "pr_title",
@@ -429,6 +430,33 @@ function validateRetryProgress(progress: ImplementationProgress): void {
         throw new Error(
           "unable to recover: invalid persisted Assignment identity",
         );
+      for (const [pending, id, file] of [
+        [stage.uncertainSubmission, stage.assignmentId, stage.invocation?.path],
+        [
+          stage.probe?.uncertainSubmission,
+          stage.probe?.assignmentId,
+          stage.probe?.path,
+        ],
+      ] as const) {
+        if (pending === undefined) continue;
+        const saved = object(pending);
+        if (
+          stage.result !== undefined ||
+          !nonempty(id) ||
+          !nonempty(file) ||
+          saved.assignmentId !== id ||
+          saved.handoffPath !== file ||
+          stage.superseded.includes(file) ||
+          !nonempty(saved.messageId) ||
+          !nonempty(saved.text) ||
+          !nonempty(saved.error) ||
+          (pending === stage.uncertainSubmission &&
+            stage.pendingPrompt !== undefined)
+        )
+          throw new Error(
+            "unable to recover: invalid persisted uncertain submission",
+          );
+      }
       for (const key of [
         "corrections",
         "correctionNotBefore",

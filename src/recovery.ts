@@ -62,12 +62,24 @@ export interface ReviewResult {
   findings_file: string | null;
 }
 
-export interface StageProgress<R> {
+export interface UncertainSubmission {
+  messageId: string;
+  assignmentId: string;
+  handoffPath: string;
+  text: string;
+  error: string;
+}
+
+export interface SubmissionProgress {
+  uncertainSubmission?: UncertainSubmission;
+}
+
+export interface StageProgress<R> extends SubmissionProgress {
   sessionid?: string;
   launchPending?: boolean;
   assignmentId?: string;
   resume?: string;
-  probe?: { path: string };
+  probe?: SubmissionProgress & { path: string; assignmentId?: string };
   invocation?: Invocation;
   pendingPrompt?: string;
   result?: R;

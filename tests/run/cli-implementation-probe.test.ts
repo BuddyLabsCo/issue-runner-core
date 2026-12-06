@@ -22,7 +22,8 @@ await test("Probe output contains only discovered identity", async (t) => {
     await readFile(saved.probe!.path, "utf8"),
   ) as Record<string, unknown>;
   assert.deepEqual(Object.keys(result).sort(), ["sessionid"]);
-  assert.deepEqual(Object.keys(saved.probe!), ["path"]);
+  assert.deepEqual(Object.keys(saved.probe!), ["path", "assignmentId"]);
+  assert.ok(saved.probe!.assignmentId);
 });
 
 await test("superseded Probe output cannot satisfy the active path", async (t) => {

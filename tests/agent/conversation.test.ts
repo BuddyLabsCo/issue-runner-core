@@ -54,6 +54,17 @@ await test("a timed-out submission retains its per-Session queue position until 
   await entered.promise;
   t.mock.timers.tick(60_000);
   await timedOut;
+  const expired = conversation.submit(
+    "expired retry",
+    "assignment",
+    path.join(tmpdir(), "test-expired.json"),
+  );
+  const expiredTimeout = assert.rejects(
+    expired,
+    /message delivery is uncertain.*timed out/,
+  );
+  t.mock.timers.tick(60_000);
+  await expiredTimeout;
   const second = conversation.submit(
     "next",
     "assignment",

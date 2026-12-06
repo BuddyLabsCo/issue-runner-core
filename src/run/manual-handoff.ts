@@ -149,7 +149,7 @@ export async function reopenPrimaryTab(
               await audit("started", null, file);
               return file;
             },
-            submit: (action) => action(),
+            submit: (text, id, file) => conversation.submit(text, id, file),
             waitForHandoffPoll: () =>
               conversation.waitForHandoffPoll(context.clock),
             rejected: (file, reason) =>
@@ -183,11 +183,11 @@ export async function reopenPrimaryTab(
     }
     if (!context.signal?.aborted) {
       const response = await context.operator.pause(
-        "Manual takeover failed. c to retain the PR and Worktree without takeover, or q to exit Runner. No Session will be reopened automatically.",
+        "Manual takeover failed. s to skip takeover and retain the PR and Worktree, or q to exit Runner. No Session will be reopened automatically.",
         context.signal,
         undefined,
         false,
-        { action: "continue", operation: "manual_takeover" },
+        { action: "skip", operation: "manual_takeover" },
       );
       if (response === "q" || response === null)
         throw new OperatorCancelled("operator cancelled");

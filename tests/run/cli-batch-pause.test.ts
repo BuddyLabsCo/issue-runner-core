@@ -11,6 +11,7 @@ import type {
   ConfirmationStatus,
   TerminalConfirmations,
 } from "../../src/run/confirmations.ts";
+import { sessionClosures } from "../support/scripted-adapter.ts";
 import { child, parentDeliveryRun, parentRun } from "../support/parent-run.ts";
 
 await test(
@@ -295,6 +296,7 @@ for (const sharedFailure of [false, true]) {
     const submitText = fixture.dependencies.terminalPlugin.onInput.bind(
       fixture.dependencies.terminalPlugin,
     );
+    const closeSession = sessionClosures(fixture.dependencies.adapter);
     let failedOnce = false;
     fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
       if (text.startsWith("Implementation assignment\n")) {
@@ -303,7 +305,8 @@ for (const sharedFailure of [false, true]) {
         if (!failedOnce) {
           failedOnce = true;
           failed.resolve();
-          throw new Error("sibling transport failed");
+          closeSession(tab);
+          return;
         }
       }
       await submitText(tab, text);
@@ -332,7 +335,7 @@ for (const sharedFailure of [false, true]) {
         result.summary.failure!,
         sharedFailure
           ? /shared Operator input failed/u
-          : /sibling transport failed/u,
+          : /Agent Session unexpectedly closed/u,
       );
       const sibling = await implementationProgress(fixture.directory, 51);
       if (sharedFailure) assert.equal(sibling.phase, "reserved");
@@ -370,6 +373,7 @@ await test(
       import { TerminalOperator } from ${JSON.stringify(new URL("../../src/adapters/terminal.ts", import.meta.url).href)};
       import { parentRun, child } from ${JSON.stringify(new URL("../support/parent-run.ts", import.meta.url).href)};
       import { validConfig } from ${JSON.stringify(new URL("../support/cli-project.ts", import.meta.url).href)};
+      import { sessionClosures } from ${JSON.stringify(new URL("../support/scripted-adapter.ts", import.meta.url).href)};
       await test("real paused input", async (t) => {
         const fixture = await parentRun(t, [child(51), child(52)], { ...validConfig, operationRetry: 0 });
         let assigned;
@@ -392,13 +396,15 @@ await test(
           }
           return inspect(input);
         };
+        const closeSession = sessionClosures(fixture.dependencies.adapter);
         const submit = fixture.dependencies.terminalPlugin.onInput.bind(fixture.dependencies.terminalPlugin);
         fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
           if (text.startsWith("Implementation assignment\\n")) {
             assigned();
             await inputStarted;
             console.log("ISSUE_FAILURE");
-            throw new Error("sibling transport failed");
+            closeSession(tab);
+            return;
           }
           return submit(tab, text);
         };

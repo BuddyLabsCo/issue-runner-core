@@ -169,7 +169,7 @@ await test("failure to reopen the manual tab does not change the publication out
   };
   fixture.dependencies.operator.pause = async (message) => {
     assert.match(message, /Manual takeover failed/);
-    return "c";
+    return "s";
   };
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "incomplete");

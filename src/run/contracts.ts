@@ -326,7 +326,7 @@ export interface OperatorIO {
       operation?: string;
       reason?: string;
       scope?: WorkScope;
-      action?: PauseAction;
+      action?: Exclude<PauseAction, "continue">;
       references?: Pick<PauseDetails, "pullRequest" | "handoffPath">;
     },
   ): Promise<string | null>;

@@ -169,7 +169,7 @@ export class TerminalConfirmations {
         ),
       );
     const line = {
-      retry: "",
+      retry: actions.includes("continue") ? "r" : "",
       restart: "",
       skip: "s",
       cancel: "q",

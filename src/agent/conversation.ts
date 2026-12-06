@@ -284,14 +284,20 @@ export class NativeConversation {
     text: string,
     assignmentId: string,
     handoffPath: string,
+    messageId: string = randomUUID(),
+    shouldSend?: () => Promise<boolean>,
   ): Promise<void> {
+    let expired = false;
     const next = this.queue.then(async () => {
       this.check();
+      if (expired || (shouldSend && !(await shouldSend()))) return;
+      this.check();
+      if (expired) return;
       this.activeHandoff = handoffPath;
       this.recheckPending = false;
       this.readiness = new AbortController();
       await this.adapter.sendMessage(this.opened!.handle, {
-        messageId: randomUUID(),
+        messageId,
         assignmentId,
         text: text.replace(/\r\n?/gu, "\n"),
       });
@@ -301,7 +307,10 @@ export class NativeConversation {
       () => next,
       "Agent message delivery is uncertain",
       this.signal,
-    );
+    ).catch((error: unknown) => {
+      expired = true;
+      throw error;
+    });
   }
 
   check() {

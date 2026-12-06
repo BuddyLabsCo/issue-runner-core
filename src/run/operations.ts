@@ -183,7 +183,10 @@ export function serializeOperator(
     write: (message) => operator.write(message),
     async pause(message, requestSignal, identity, allowsSkip = false, details) {
       const scope = details?.scope ?? { kind: "run" };
-      const legal: PauseAction[] = [details?.action ?? "retry", "cancel"];
+      const legal: PauseAction[] =
+        details?.operation === "submit_text"
+          ? ["continue", "retry", "cancel"]
+          : [details?.action ?? "retry", "cancel"];
       if (allowsSkip && scope.kind === "issue") legal.splice(1, 0, "skip");
       const operation = details?.operation ?? "workflow_intervention";
       try {
