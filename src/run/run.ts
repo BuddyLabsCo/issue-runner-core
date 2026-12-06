@@ -203,6 +203,12 @@ async function executeProject(
         operator.advance(() => adapter.sendMessage(handle, message)),
       closeSession: (handle) =>
         operator.advance(() => adapter.closeSession(handle, signal)),
+      ...(adapter.subscribeSessionEvents
+        ? {
+            subscribeSessionEvents: (handle, callback) =>
+              adapter.subscribeSessionEvents!(handle, callback),
+          }
+        : {}),
       dispose: () => adapter.dispose(),
     },
   };

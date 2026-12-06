@@ -123,11 +123,10 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     operator.write(
       `Issue #${progress.ticket} ${input.progressLabel ?? purpose} sessionid=${sessionid()} handoff=${file}`,
     );
-  const sleep = async (ms: number) => {
-    signal?.throwIfAborted();
-    await clock.sleep(ms);
-    signal?.throwIfAborted();
-  };
+  const reportCleanup = (error: unknown) =>
+    operator.write(
+      `Issue #${progress.ticket} Session subscription retained: ${String(error)}`,
+    );
   await mkdir(path.join(loaded.directory, "handoffs"), { recursive: true });
   try {
     let opened = false;
@@ -186,8 +185,10 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       if (identity !== undefined) {
         await saveIdentity(identity);
         await persist();
+        await conversation.observe(reportCleanup);
         return;
       }
+      await conversation.observe(reportCleanup);
       if (primaryExecution && !stage.invocation) progress.phase = "probing";
       // A resumed Session must also prove its identity when the Adapter cannot.
       const ref = await probeSession({
@@ -201,7 +202,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         },
         submit: (action) =>
           input.submitText ? input.submitText(action) : action(),
-        sleep: () => sleep(250),
+        sleep: () => conversation.wait(clock),
         rejected: (path, reason) =>
           operator.write(`Invalid Probe: ${reason}; rejected handoff=${path}`),
       });
@@ -249,6 +250,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         }
       }
       if (!allowed) return false;
+      conversation.check();
       const submit = () =>
         conversation.submit(
           text,
@@ -273,6 +275,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       signal?.throwIfAborted();
       if (opened) conversation.check();
       const observed = await readHandoff(stage.invocation.path);
+      if (opened) conversation.check();
       if (observed === undefined && stage.pendingPrompt !== undefined) {
         if (!(await submitWork(stage.pendingPrompt))) return;
         resumeIfMissing = false;
@@ -289,9 +292,9 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         let result;
         try {
           result = await input.accept(observed.text);
-          signal?.throwIfAborted();
+          conversation.check();
         } catch (error) {
-          signal?.throwIfAborted();
+          conversation.check();
           if (
             error instanceof OperatorCancelled ||
             error instanceof TicketSkipped
@@ -313,6 +316,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
           show(stage.invocation.path);
           continue;
         }
+        conversation.revoke();
         stage.result = result;
         delete stage.pendingPrompt;
         progress.phase = completed;
@@ -326,13 +330,13 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         }
         return;
       }
-      await sleep(250);
+      await conversation.wait(clock);
     }
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("unable to recover"))
       operator.write(error.message);
     throw error;
   } finally {
-    conversation.revoke();
+    await conversation.releaseRetained(reportCleanup);
   }
 }

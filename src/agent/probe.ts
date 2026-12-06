@@ -39,9 +39,12 @@ export async function probeSession(input: {
     for (;;) {
       input.conversation.check();
       const observed = await readHandoff(path);
+      input.conversation.check();
       if (observed !== undefined) {
         try {
-          return probeReference(observed.text);
+          const reference = probeReference(observed.text);
+          input.conversation.settleAssignment();
+          return reference;
         } catch (error) {
           reason = error instanceof Error ? error.message : String(error);
           input.rejected(path, reason);
