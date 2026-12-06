@@ -379,12 +379,9 @@ interface RunControl {
 }
 ```
 
-- CLI presents one active Pause at a time in FIFO order. MCP can respond to any unresolved Pause, including a queued one.
-- Each Pause blocks new work in its own scope from creation, regardless of CLI confirmation state. A consumed or invalidated Pause cannot be used again.
-- `getStatus` returns a consistent snapshot of currently known work. Discovery can add Issues during the Run.
-- `respondToPause` acknowledges the accepted decision, not completion of the resulting workflow action.
-- Once cancellation is accepted, invalidate every unresolved Pause and reject new Pause responses. Repeated `endRun` requests do not repeat cleanup.
-- Completed Runs expose their final snapshot until a key press or `endRun`. An accepted `endRun` exits after cleanup without waiting for a key press.
+- CLI displays one Pause at a time (FIFO); MCP can respond to any unresolved Pause. Each blocks new work in its scope.
+- `getStatus` returns a consistent snapshot of known work. `respondToPause` acknowledges acceptance, not action completion.
+- Cancellation invalidates all Pauses. `endRun` idempotently requests exit after cleanup. Completed Runs remain queryable until a key press or `endRun`.
 
 ### MCP startup and tools
 
