@@ -34,7 +34,7 @@ export async function publishImplementation(
     context: RunContext;
     codeHost: CodeHost;
     read: ReadOperation;
-    persistDispatch: () => Promise<void>;
+    persistDispatch: () => undefined;
     autoMerge: boolean;
     observedConflict?: boolean;
   },
@@ -360,6 +360,13 @@ export async function publishImplementation(
           pending,
           checksDeadline,
           advance: context.advance,
+          admissionRevision: () =>
+            context.confirmations?.admissionRevision ?? 0,
+          observeChecks: async () => {
+            const observation = await observeHead();
+            await stopIfMerged(observation);
+            return observation.checks;
+          },
           persistDispatch: input.persistDispatch,
         });
         if (decision === "refresh") continue;

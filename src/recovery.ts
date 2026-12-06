@@ -1,3 +1,4 @@
+import { renameSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -247,11 +248,32 @@ export interface MaintenanceProgress {
   batch?: string;
 }
 
+function checkpointData(
+  file: string,
+  progress: ImplementationProgress | BatchProgress | MaintenanceProgress,
+) {
+  return {
+    temp: `${file}.tmp`,
+    text: `${JSON.stringify(progress, null, 2)}\n`,
+  };
+}
+
 export async function saveProgress(
   file: string,
   progress: ImplementationProgress | BatchProgress | MaintenanceProgress,
 ): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(`${file}.tmp`, `${JSON.stringify(progress, null, 2)}\n`);
-  await rename(`${file}.tmp`, file);
+  const { temp, text } = checkpointData(file, progress);
+  await writeFile(temp, text);
+  await rename(temp, file);
+}
+
+// Commit uncertainty in the admitted turn; the retryable checkpoint already created the directory.
+export function saveDispatchProgress(
+  file: string,
+  progress: ImplementationProgress,
+): undefined {
+  const { temp, text } = checkpointData(file, progress);
+  writeFileSync(temp, text);
+  renameSync(temp, file);
 }

@@ -1,11 +1,12 @@
 import type { RepairProgress } from "../recovery.ts";
 import {
   ActionsRerunRejected,
+  type ActionsRunObservation,
   type CodeHost,
   type RequiredCheck,
 } from "./contracts.ts";
 import type { ReadOperation } from "./discovery.ts";
-import { pauseForOperator } from "./operations.ts";
+import { OperationStopped, pauseForOperator } from "./operations.ts";
 import type { IssueStageContext } from "../agent/stage.ts";
 import type { RunContext } from "./run.ts";
 
@@ -44,7 +45,9 @@ interface RecheckInput {
   pending: boolean;
   checksDeadline: () => number;
   advance: RunContext["advance"];
-  persistDispatch: () => Promise<void>;
+  admissionRevision: () => number;
+  observeChecks: () => Promise<RequiredCheck[]>;
+  persistDispatch: () => undefined;
 }
 
 export async function recheckNoChangeCI(
@@ -118,10 +121,14 @@ export async function recheckNoChangeCI(
       "rerun_failed_actions_jobs",
       target,
       () => dispatchRerun(input, checkpoint),
-      { retry: "never" },
+      {
+        retry: "never",
+        auditResult: (sent) => (sent ? "succeeded" : "skipped"),
+      },
     );
   } catch (error) {
     signal?.throwIfAborted();
+    if (error instanceof OperationStopped) throw error;
     return pause(
       `Cannot rerun failed jobs for GitHub Actions run ${runId}: ${error instanceof Error ? error.message : String(error)}.`,
     );
@@ -143,26 +150,63 @@ async function saveRerun(
   await input.stage.persist();
 }
 
+function canDispatchRerun(
+  checkpoint: RerunCheckpoint,
+  run: ActionsRunObservation,
+  checks: RequiredCheck[],
+): boolean {
+  return (
+    run.attempt === checkpoint.previousAttempt &&
+    run.status === "completed" &&
+    run.conclusion !== "success" &&
+    !checks.some((check) => check.bucket === "pending") &&
+    checks.some(
+      (check) =>
+        check.actionsRunId === checkpoint.runId &&
+        (check.bucket === "fail" || check.bucket === "cancel"),
+    )
+  );
+}
+
 async function dispatchRerun(
   input: RecheckInput,
   checkpoint: RerunCheckpoint,
-): Promise<void> {
-  const { stage, codeHost, advance } = input;
-  let dispatched = false;
-  const dispatch = () => {
-    stage.signal?.throwIfAborted();
-    dispatched = true;
-    return codeHost.rerunFailedJobs({
-      repository: stage.progress.repository,
-      runId: checkpoint.runId,
-    });
+): Promise<boolean> {
+  const { stage, codeHost } = input;
+  const advance = input.advance ?? ((action) => action());
+  const query = {
+    repository: stage.progress.repository,
+    runId: checkpoint.runId,
   };
+  let dispatched = false;
   try {
     checkpoint.retryable = true;
     await saveRerun(input, checkpoint);
-    delete checkpoint.retryable;
-    await input.persistDispatch();
-    await (advance ? advance(dispatch) : dispatch());
+    for (;;) {
+      const evidence = await advance(async () => ({
+        revision: input.admissionRevision(),
+        checks: await input.observeChecks(),
+        run: await codeHost.observeActionsRun(query),
+      }));
+      const { run, checks } = evidence;
+      if (run.attempt > checkpoint.previousAttempt) {
+        delete checkpoint.retryable;
+        await stage.persist();
+        return false;
+      }
+      if (!canDispatchRerun(checkpoint, run, checks)) return false;
+      const sent = await advance(() => {
+        // A Pause during asynchronous observation requires fresh evidence, not stale admission.
+        if (input.admissionRevision() !== evidence.revision)
+          return Promise.resolve(false);
+        stage.signal?.throwIfAborted();
+        delete checkpoint.retryable;
+        input.persistDispatch();
+        dispatched = true;
+        return codeHost.rerunFailedJobs(query).then(() => true);
+      });
+      if (sent) return true;
+    }
   } catch (error) {
     if (!dispatched || error instanceof ActionsRerunRejected) {
       checkpoint.retryable = true;

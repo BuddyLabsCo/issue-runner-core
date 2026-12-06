@@ -160,3 +160,57 @@ await test(
     assert.equal(fixture.repairs.tasks.length, 1);
   },
 );
+
+await test("matching recovery does not replay a rerun whose POST outcome is uncertain", async (t) => {
+  const fixture = await exhaustedLegacyCiRepair(t);
+  const failed = { ...failedCheck, actionsRunId: "45019148280" };
+  const interrupt = new AbortController();
+  fixture.dependencies.signal = interrupt.signal;
+  let posts = 0;
+  let visibleAttempt = 1;
+  let recovering = false;
+  let recoveryObservations = 0;
+  fixture.publicationState.onChecks = async () =>
+    visibleAttempt === 1
+      ? [failed]
+      : [{ ...failed, state: "SUCCESS", bucket: "pass" }];
+  fixture.dependencies.codeHost.observeActionsRun = async () => {
+    if (recovering && ++recoveryObservations > 1) visibleAttempt = 2;
+    return {
+      attempt: visibleAttempt,
+      status: "completed",
+      conclusion: visibleAttempt === 1 ? "failure" : "success",
+    };
+  };
+  let dispatched!: Awaited<ReturnType<typeof fixture.snapshot>>;
+  fixture.dependencies.codeHost.rerunFailedJobs = async () => {
+    posts++;
+    dispatched = await fixture.snapshot();
+    const rerun =
+      dispatched.publication!.ciRepair!.attempts.at(-1)!.actionsRerun!;
+    assert.equal(rerun.previousAttempt, 1);
+    assert.equal(
+      rerun.retryable,
+      undefined,
+      "uncertain POST evidence must be persisted before dispatch",
+    );
+    interrupt.abort();
+    throw new Error("response lost");
+  };
+  assert.equal((await fixture.run()).summary.outcome, "cancelled");
+  assert.equal(posts, 1);
+  await publish(
+    path.join(
+      fixture.directory,
+      "recovery",
+      `${dispatched.input_hash}-50.json`,
+    ),
+    dispatched,
+  );
+  recovering = true;
+  fixture.dependencies.signal = new AbortController().signal;
+  assert.match((await fixture.run()).summary.tickets![0]!.detail, /CI-ready/u);
+  assert.equal(posts, 1);
+  assert.equal(recoveryObservations >= 2, true);
+  assert.equal(fixture.repairs.tasks.length, 1);
+});

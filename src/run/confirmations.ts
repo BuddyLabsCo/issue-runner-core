@@ -56,6 +56,7 @@ class PauseResponseError extends Error {
 export class TerminalConfirmations {
   private readonly pending: PendingConfirmation[] = [];
   private reading = false;
+  private revision = 0;
   private completed = false;
   private cancelTask: Promise<void> | undefined;
   private readonly skippedIssues = new Set<number>();
@@ -78,6 +79,11 @@ export class TerminalConfirmations {
     this.signal = signal;
     this.runId = runId;
     this.cancelRun = cancelRun;
+  }
+
+  // Evidence spanning an asynchronous admission must be refreshed if a Pause opened.
+  get admissionRevision(): number {
+    return this.revision;
   }
 
   get status(): ConfirmationStatus {
@@ -296,6 +302,7 @@ export class TerminalConfirmations {
         },
       };
       signal.addEventListener("abort", entry.cancel, { once: true });
+      this.revision++;
       this.pending.push(entry);
       this.operator.confirmationStatus?.(this.status);
       void this.display();

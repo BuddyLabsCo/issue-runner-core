@@ -7,6 +7,7 @@ import {
   checkpointVersion,
   executionCheckpointPath,
   saveProgress,
+  saveDispatchProgress,
   type ImplementationProgress,
 } from "../recovery.ts";
 import { runIssueStage, type IssueStageContext } from "../agent/stage.ts";
@@ -271,7 +272,7 @@ async function executeStandalone(
       context,
       codeHost: input.codeHost,
       read,
-      persistDispatch: () => saveProgress(progressFile, progress),
+      persistDispatch: () => saveDispatchProgress(progressFile, progress),
       autoMerge: input.autoMerge,
       observedConflict: conflict,
     });
