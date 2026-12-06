@@ -224,6 +224,7 @@ export async function executeRun(
   let parentTicket = 0;
   let targetBranch = "unresolved";
   let summary: RunSummary | undefined;
+  let runId: string | undefined;
   try {
     dependencies.signal?.throwIfAborted();
     const options = parseArguments(argv, dependencies.commandName);
@@ -241,6 +242,7 @@ export async function executeRun(
     )
       throw new Error("issueList must not be empty for value-less --issue");
     targetBranch = loaded.config.targetBranch ?? "unresolved";
+    const liveRunId = (runId = randomUUID());
     const enhancements =
       dependencies.enhancements ??
       (await discoverEnhancements(
@@ -260,12 +262,11 @@ export async function executeRun(
         delay(ms, undefined, signal ? { signal } : {}),
     };
     const timestamp = clock.now().toISOString();
-    const runId = randomUUID();
     const audit = new AuditLog(
       loaded.directory,
       timestamp,
       parentTicket,
-      runId,
+      liveRunId,
     );
     await supervisedAuditWrite(
       () => audit.create(),
@@ -280,7 +281,7 @@ export async function executeRun(
       dependencies.codeHost ?? new GitHubCodeHost(),
       {
         audit,
-        runId,
+        runId: liveRunId,
         runArguments: [...argv],
         clock,
         operator: dependencies.operator,
@@ -299,7 +300,7 @@ export async function executeRun(
         () =>
           audit.append({
             timestamp: clock.now().toISOString(),
-            runId,
+            runId: liveRunId,
             project,
             parentTicket: runSummary.parentTicket,
             phase: "complete",
@@ -325,6 +326,7 @@ export async function executeRun(
       dependencies.signal?.aborted === true;
     const failed: RunSummary = {
       ...summary,
+      ...(runId ? { runId } : {}),
       outcome: cancelled ? "cancelled" : "failed",
       project,
       parentTicket,

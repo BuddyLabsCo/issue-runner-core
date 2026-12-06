@@ -8,6 +8,23 @@ import { nonempty, object, readHandoff } from "./handoff.ts";
 
 type NativeRole = "implement" | "review" | "documentation";
 
+export function isNativeSessionReference(
+  ref: unknown,
+  progress: ImplementationProgress,
+  runId: string,
+): ref is string {
+  return (
+    nonempty(ref) &&
+    ![
+      runId,
+      progress.execution_id,
+      progress.ownership_id,
+      "latest",
+      "last",
+    ].includes(ref)
+  );
+}
+
 export function nativeSession(
   profile: AgentConfig,
   sessionid: string,

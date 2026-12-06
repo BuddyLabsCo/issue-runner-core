@@ -505,7 +505,7 @@ await test("a parent consumes retained handoff evidence for its recorded executi
   >;
   assert.equal(after.phase, "implementation_completed");
   assert.equal(after.execution_id, before.execution_id);
-  assert.equal(after.run_id, before.run_id);
+  assert.equal(after.ownership_id, before.ownership_id);
   assert.deepEqual(after.roles, before.roles);
   assert.deepEqual(fixture.dispatched, [51]);
   assert.deepEqual(fixture.writes, ["label:51", "assignee:51"]);

@@ -154,8 +154,13 @@ export async function exhaustedLegacyCiRepair(t: TestContext) {
   const second = {
     ...budget.attempts[0]!,
     attempt_id: secondId,
-    worktree: path.join(fixture.directory, "worktrees", saved.run_id, suffix),
-    branch: `sandcastle/run-${saved.run_id}/${suffix}`,
+    worktree: path.join(
+      fixture.directory,
+      "worktrees",
+      saved.ownership_id,
+      suffix,
+    ),
+    branch: `sandcastle/run-${saved.ownership_id}/${suffix}`,
     sessionid: "ci-session-2",
     agent: validConfig.agents.ciRepair.agent,
     resume: validConfig.agents.ciRepair.resume.replaceAll(

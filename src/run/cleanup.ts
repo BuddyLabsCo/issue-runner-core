@@ -123,7 +123,7 @@ export async function cleanupExecution(input: {
         `ticket-${progress.ticket}`,
       ) ||
     progress.branch !==
-      `issue-runner/${progress.run_id}/ticket-${progress.ticket}` ||
+      `issue-runner/${progress.ownership_id}/ticket-${progress.ticket}` ||
     resources.some(
       (resource) =>
         !path.isAbsolute(resource.worktree) ||

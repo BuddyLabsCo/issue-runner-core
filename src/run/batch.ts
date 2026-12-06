@@ -10,7 +10,7 @@ export async function runBatch(
     tickets: BatchTicket[];
     selection?: Awaited<ReturnType<typeof selectIssueBatch>>;
     controller: AbortController;
-    document: (batch: string, runId: string) => Promise<RunSummary>;
+    document: (batch: string, ownershipId: string) => Promise<RunSummary>;
   },
 ): Promise<RunSummary> {
   const {
@@ -39,7 +39,10 @@ export async function runBatch(
       : {}),
   });
   if (selection.documentation) {
-    const result = await document(selection.documentation, selection.runId);
+    const result = await document(
+      selection.documentation,
+      selection.ownershipId,
+    );
     if (result.outcome === "succeeded") await selection.complete();
     return result;
   }
@@ -57,7 +60,7 @@ export async function runBatch(
           : {}),
         loaded,
         tracker,
-        context: { ...context, runId: selection.runId },
+        context: { ...context, ownershipId: selection.ownershipId },
         summary,
         read,
         fetchBase,
@@ -92,7 +95,7 @@ export async function runBatch(
     if (resolved && needsDocumentation) {
       const maintenance = await document(
         await selection.scheduleDocumentation(),
-        selection.runId,
+        selection.ownershipId,
       );
       if (maintenance.outcome !== "succeeded") return summary;
     }

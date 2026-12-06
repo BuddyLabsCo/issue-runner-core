@@ -81,7 +81,7 @@ export function recoverIssue(
         context.retained?.set(archive, context.retained.get(file));
         attempt = {
           ...attempt,
-          context: { ...context, runId: randomUUID() },
+          context: { ...context, ownershipId: randomUUID() },
         };
         restarting = true;
         action = start;
@@ -146,7 +146,7 @@ export async function restoreExecution(input: {
   repository: string;
   targetBranch: string;
   documentation: boolean;
-  runId: string;
+  ownershipId: string;
   inputHash: string;
   now: number;
   scope: RunScope;
@@ -161,7 +161,7 @@ export async function restoreExecution(input: {
     repository,
     targetBranch,
     documentation,
-    runId,
+    ownershipId,
   } = input;
   const purpose = documentation ? "documentation" : "implement";
   try {
@@ -184,16 +184,25 @@ export async function restoreExecution(input: {
               nonempty(reservation[key]),
             )) ||
         !nonempty(saved.execution_id) ||
-        !nonempty(saved.run_id) ||
+        !nonempty(saved.ownership_id) ||
         !nonempty(saved.worktree) ||
         !path.isAbsolute(saved.worktree) ||
-        !nonempty(saved.branch) ||
+        saved.worktree !==
+          path.join(
+            loaded.directory,
+            "worktrees",
+            saved.execution_id,
+            `ticket-${number}`,
+          ) ||
+        saved.branch !==
+          `issue-runner/${saved.ownership_id}/ticket-${number}` ||
         !nonempty(saved.base) ||
         (![
           "implementing",
           "documenting",
           "worktree_created",
-          ...(documentation ? ["reserved", "probing"] : []),
+          "reserved",
+          ...(documentation ? ["probing"] : []),
         ].includes(String(saved.phase)) &&
           saved.result === undefined) ||
         ![
@@ -202,7 +211,8 @@ export async function restoreExecution(input: {
           "documenting",
           "documentation_completed",
           "worktree_created",
-          ...(documentation ? ["reserved", "probing"] : []),
+          "reserved",
+          ...(documentation ? ["probing"] : []),
           "reviewing",
           "review_completed",
           "fixing_review",
@@ -219,11 +229,11 @@ export async function restoreExecution(input: {
         );
       const roles = object(saved.roles);
       const implement = object(roles[purpose] ?? {});
+      const reserved = saved.phase === "reserved";
       const early =
+        reserved ||
         (documentation &&
-          ["reserved", "worktree_created", "probing"].includes(
-            String(saved.phase),
-          )) ||
+          ["worktree_created", "probing"].includes(String(saved.phase))) ||
         (saved.phase === "worktree_created" && nonempty(implement.sessionid));
       const invocation = object(saved.invocation ?? {});
       if (
@@ -238,6 +248,30 @@ export async function restoreExecution(input: {
       )
         throw new Error(
           "unable to recover: missing native implementation context",
+        );
+      if (
+        reserved &&
+        (Object.keys(roles).length > 0 ||
+          (saved.superseded as unknown[]).length > 0 ||
+          [
+            "probe",
+            "invocation",
+            "pendingPrompt",
+            "sessionid",
+            "agent",
+            "resume",
+            "result",
+            "pr_title",
+            "pr_body",
+            "publication",
+            "reviews",
+            "noChange",
+            "noChangeClosure",
+            "cleanup",
+          ].some((key) => saved[key] !== undefined))
+      )
+        throw new Error(
+          "unable to recover: reserved checkpoint contains Agent or delivery progress",
         );
       const restored = saved as unknown as ImplementationProgress;
       await validateNativeSessions(restored, loaded);
@@ -258,15 +292,7 @@ export async function restoreExecution(input: {
           path.isAbsolute(value) &&
           path.dirname(value) === path.join(loaded.directory, "handoffs");
         if (
-          saved.run_id !== runId ||
-          saved.worktree !==
-            path.join(
-              loaded.directory,
-              "worktrees",
-              restored.execution_id,
-              `ticket-${number}`,
-            ) ||
-          saved.branch !== `issue-runner/${restored.run_id}/ticket-${number}` ||
+          saved.ownership_id !== ownershipId ||
           saved.reviews !== undefined ||
           saved.noChange !== undefined ||
           !restored.superseded.every(owned) ||

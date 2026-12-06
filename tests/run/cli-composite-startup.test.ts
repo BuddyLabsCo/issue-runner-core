@@ -6,6 +6,7 @@ import path from "node:path";
 import { executeCli } from "../../src/cli.ts";
 import {
   implementationRun,
+  onlyRunId,
   implementationCommand,
   committed,
   deferred,
@@ -156,7 +157,8 @@ for (const identity of [
   "  ",
   "latest",
   "last",
-  "run_id",
+  "live_run_id",
+  "ownership_id",
   "execution_id",
   null,
   42,
@@ -170,9 +172,11 @@ for (const identity of [
       }
       await publish(String(assignment.path), {
         sessionid:
-          identity === "run_id" || identity === "execution_id"
-            ? (await fixture.snapshot())[identity]
-            : identity,
+          identity === "live_run_id"
+            ? await onlyRunId(fixture.directory)
+            : identity === "ownership_id" || identity === "execution_id"
+              ? (await fixture.snapshot())[identity]
+              : identity,
       });
     };
     assert.equal((await fixture.run()).summary.outcome, "cancelled");

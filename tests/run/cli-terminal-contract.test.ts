@@ -2,6 +2,7 @@
 import {
   implementationCommand,
   implementationRun,
+  onlyRunId,
 } from "../support/implementation-run.ts";
 import assert from "node:assert/strict";
 import { readdir, writeFile } from "node:fs/promises";
@@ -302,7 +303,8 @@ for (const identity of [
   "  ",
   "latest",
   "last",
-  "run_id",
+  "live_run_id",
+  "ownership_id",
   "execution_id",
   null,
   42,
@@ -324,9 +326,11 @@ for (const identity of [
               },
               async waitUntilReady() {
                 return (
-                  identity === "run_id" || identity === "execution_id"
-                    ? (await fixture.snapshot())[identity]
-                    : identity
+                  identity === "live_run_id"
+                    ? await onlyRunId(fixture.directory)
+                    : identity === "ownership_id" || identity === "execution_id"
+                      ? (await fixture.snapshot())[identity]
+                      : identity
                 ) as string;
               },
               onAssignment() {
@@ -341,7 +345,9 @@ for (const identity of [
       },
     };
     fixture.dependencies.operator.pause = async () => "q";
-    await executeCli(implementationCommand, dependencies);
+    const result = await executeCli(implementationCommand, dependencies);
+    assert.equal(result.summary.outcome, "failed");
+    assert.match(result.summary.failure!, /Invalid native session identity/u);
     assert.equal(fixture.state.taskCount, 0);
     assert.equal((await fixture.snapshot()).roles.implement, undefined);
     assert.equal(fixture.state.closedTabs.length, 0);

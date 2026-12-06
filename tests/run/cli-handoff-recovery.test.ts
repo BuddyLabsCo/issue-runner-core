@@ -39,7 +39,8 @@ await test("restart reprocesses a verified handoff when completion persistence f
     assert.ok(message.includes(obstruction));
     return "q";
   };
-  assert.equal((await fixture.run()).summary.outcome, "cancelled");
+  const first = await fixture.run();
+  assert.equal(first.summary.outcome, "cancelled");
   const saved = await fixture.snapshot();
   assert.equal(saved.phase, "implementing");
   assert.equal(saved.result, undefined);
@@ -79,7 +80,22 @@ await test("restart reprocesses a verified handoff when completion persistence f
   assert.deepEqual(recovered.result, committed());
   assert.deepEqual(recovered.invocation, saved.invocation);
   assert.deepEqual(recovered.roles, saved.roles);
+  assert.equal(recovered.checkpoint_version, 2);
+  assert.ok(first.summary.runId);
+  assert.ok(result.summary.runId);
+  assert.notEqual(first.summary.runId, result.summary.runId);
+  assert.equal(recovered.ownership_id, saved.ownership_id);
+  assert.equal(recovered.branch, saved.branch);
+  assert.equal(recovered.worktree, saved.worktree);
   assert.equal(recovered.execution_id, saved.execution_id);
+  assert.equal(
+    fixture.state.events.filter((event) => event === "reserve").length,
+    1,
+  );
+  assert.equal(
+    (await fixture.dependencies.codeHost.listPullRequests()).length,
+    1,
+  );
   assert.equal(recovered.pr_title, committed().pr_title);
   assert.equal(recovered.pr_body, committed().pr_body);
   assert.equal(fixture.state.probeCount, 1);

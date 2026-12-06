@@ -263,7 +263,7 @@ await test("a changed target branch starts separate documentation and retains th
   assert.equal((await fixture.run()).summary.outcome, "succeeded");
   const current = await fixture.snapshot();
   assert.notEqual(current.ticket, previous.ticket);
-  assert.notEqual(current.run_id, previous.run_id);
+  assert.notEqual(current.ownership_id, previous.ownership_id);
   assert.notEqual(current.worktree, previous.worktree);
   assert.equal(fixture.maintenance.creates, 2);
   await access(previous.worktree);
@@ -341,7 +341,7 @@ await test("unrecoverable documentation offers an explicit whole-occurrence rest
   assert.equal(fixture.maintenance.creates, 2);
   const current = await fixture.snapshot();
   assert.notEqual(current.execution_id, previous.execution_id);
-  assert.notEqual(current.run_id, previous.run_id);
+  assert.notEqual(current.ownership_id, previous.ownership_id);
   await access(previous.worktree);
   await access(previous.probe!.path);
 });

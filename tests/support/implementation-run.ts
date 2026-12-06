@@ -38,6 +38,18 @@ export function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+export async function onlyRunId(directory: string): Promise<string> {
+  const logs = path.join(directory, "logs");
+  const files = await readdir(logs);
+  assert.equal(files.length, 1);
+  const first = (await readFile(path.join(logs, files[0]!), "utf8")).split(
+    "\n",
+  )[0]!;
+  const { runId } = JSON.parse(first) as { runId: string };
+  assert.ok(runId);
+  return runId;
+}
+
 export async function implementationProgress(
   directory: string,
   ticket: number,

@@ -38,7 +38,10 @@ await test("completed documentation from another Run cannot satisfy a Batch clos
     await readFile(occurrenceFile, "utf8"),
   ) as MaintenanceProgress;
   assert.equal(occurrence.phase, "completed");
-  const unrelated = JSON.stringify({ ...occurrence, run_id: "another-run" });
+  const unrelated = JSON.stringify({
+    ...occurrence,
+    ownership_id: "another-run",
+  });
   await writeFile(occurrenceFile, unrelated);
   fixture.dependencies.operator.pause = async (message) => {
     assert.equal(
@@ -98,7 +101,7 @@ await test("restarted automatic documentation keeps its Batch association throug
   fixture.state.onDocument = async () => controller.abort();
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const restarted = await implementationProgress(fixture.directory, 101);
-  assert.equal(restarted.run_id, batch.run_id);
+  assert.equal(restarted.ownership_id, batch.ownership_id);
   assert.notEqual(restarted.execution_id, old.execution_id);
   assert.notEqual(restarted.worktree, old.worktree);
   assert.notEqual(restarted.invocation!.path, old.invocation!.path);

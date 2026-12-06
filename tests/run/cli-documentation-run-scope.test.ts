@@ -1,8 +1,17 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
-import { access, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  access,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { stringify } from "yaml";
 import {
   type BatchProgress,
   type ImplementationProgress,
@@ -67,8 +76,8 @@ await test("standalone documentation recovers after Review switch and Review-dep
     const saved = await fixture.snapshot();
     const maintenance = await checkpoint(fixture.directory, "-document.json");
     const execution = await checkpoint(fixture.directory, "-document-50.json");
-    assert.equal(maintenance.value.checkpoint_version, 1);
-    assert.equal(execution.value.checkpoint_version, 1);
+    assert.equal(maintenance.value.checkpoint_version, 2);
+    assert.equal(execution.value.checkpoint_version, 2);
     assert.equal(
       (maintenance.value.run_scope as { selector: { kind: string } }).selector
         .kind,
@@ -311,5 +320,84 @@ for (const selector of ["parent", "issue"] as const) {
     assert.equal(await readFile(maintenance.file, "utf8"), maintenance.text);
     await access(saved.worktree);
     await access(saved.probe!.path);
+  });
+}
+
+for (const cause of ["scope mismatch", "version 1"] as const) {
+  await test(`${cause} ignores the pending Batch and maintenance occurrence and retains its artifacts`, async (t) => {
+    const fixture = await batchDocumentationRun(t, [
+      child(51, { labels: ["ready-for-agent", "Docs"] }),
+    ]);
+    fixture.state.onDocument = async () => {
+      fixture.controller.abort();
+    };
+    assert.equal((await fixture.run()).summary.outcome, "cancelled");
+    const original = await implementationProgress(fixture.directory, 100);
+    const delivered = await implementationProgress(fixture.directory, 51);
+    const recovery = path.join(fixture.directory, "recovery");
+    let files = await readdir(recovery);
+    if (cause === "version 1") {
+      const scope = { ...original.run_scope, version: 1 };
+      const hash = createHash("sha256")
+        .update(JSON.stringify(scope))
+        .digest("hex");
+      const legacyFiles: string[] = [];
+      for (const file of files) {
+        const old = path.join(recovery, file);
+        const { ownership_id, ...progress } = JSON.parse(
+          await readFile(old, "utf8"),
+        ) as BatchProgress;
+        const legacy = file.replace(original.input_hash, hash);
+        const target = path.join(recovery, legacy);
+        await rename(old, target);
+        await writeFile(
+          target,
+          JSON.stringify({
+            ...progress,
+            run_scope: scope,
+            checkpoint_version: 1,
+            input_hash: hash,
+            run_id: ownership_id,
+          }),
+        );
+        legacyFiles.push(legacy);
+      }
+      files = legacyFiles;
+    }
+    const saved = await Promise.all(
+      files.map((file) => readFile(path.join(recovery, file), "utf8")),
+    );
+    if (cause === "scope mismatch")
+      await writeFile(
+        path.join(fixture.directory, "config.yaml"),
+        stringify({
+          ...batchDocumentationConfig,
+          targetBranch: "another-target",
+        }),
+      );
+    await publish(original.invocation!.path, documentationNoChange);
+    fixture.dependencies.signal = new AbortController().signal;
+    assert.equal((await fixture.run()).summary.outcome, "succeeded");
+    assert.equal(fixture.maintenance.length, 1);
+    assert.equal(fixture.maintenance[0]!.state, "open");
+    assert.deepEqual(fixture.cleanup, [delivered.worktree]);
+    await access(original.worktree);
+    await access(original.probe!.path);
+    await access(original.invocation!.path);
+    assert.equal(fixture.merged.size, 1);
+    assert.equal(
+      (await fixture.dependencies.codeHost.listPullRequests()).length,
+      1,
+    );
+    assert.equal(
+      fixture.events.filter((event) => event === "document").length,
+      1,
+    );
+    assert.deepEqual(
+      await Promise.all(
+        files.map((file) => readFile(path.join(recovery, file), "utf8")),
+      ),
+      saved,
+    );
   });
 }

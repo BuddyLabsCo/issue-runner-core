@@ -11,7 +11,7 @@ import {
   implementationProgress,
   publish,
 } from "../support/implementation-run.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import { child, parentDeliveryRun } from "../support/parent-run.ts";
 
 for (const boundary of [
   "startup",
@@ -95,10 +95,18 @@ for (const boundary of [
 }
 
 await test("q in a sibling's non-Agent pause cancels pending readiness", async (t) => {
-  const fixture = await parentRun(t, [child(51), child(52)], {
+  const fixture = await parentDeliveryRun(t, [child(51), child(52)], {
     ...validConfig,
     operationRetry: 0,
   });
+  const created: string[] = [];
+  const createWorktree = fixture.dependencies.gitWorkspace.createWorktree.bind(
+    fixture.dependencies.gitWorkspace,
+  );
+  fixture.dependencies.gitWorkspace.createWorktree = async (input) => {
+    created.push(input.worktree);
+    await createWorktree(input);
+  };
   const entered = deferred<void>();
   const paused = deferred<void>();
   const release = deferred<void>();
@@ -168,6 +176,106 @@ await test("q in a sibling's non-Agent pause cancels pending readiness", async (
   }
   assert.deepEqual(submissions, [validConfig.agents.implement.start]);
   assert.deepEqual(fixture.dispatched, []);
+  const first = await running;
+  const saved = await implementationProgress(fixture.directory, 51);
+  const uncertain = await implementationProgress(fixture.directory, 52);
+  await access(saved.worktree);
+  fixture.dependencies.terminalPlugin.execute = start;
+  fixture.dependencies.gitWorkspace.inspect = inspect;
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.operator.pause = async (message) => {
+    // Retry the failed Git observation; only the sibling's uncertain launch needs a restart.
+    assert.match(
+      message,
+      /Git unavailable before dispatch|restart the entire Issue #52/u,
+    );
+    return "";
+  };
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.ok(first.summary.runId);
+  assert.ok(result.summary.runId);
+  assert.notEqual(result.summary.runId, first.summary.runId);
+  const restored = await implementationProgress(fixture.directory, 51);
+  for (const key of [
+    "ownership_id",
+    "execution_id",
+    "worktree",
+    "branch",
+    "base",
+    "reservation",
+  ] as const)
+    assert.deepEqual(restored[key], saved[key]);
+  assert.notEqual(
+    (await implementationProgress(fixture.directory, 52)).execution_id,
+    uncertain.execution_id,
+  );
+  assert.equal(
+    created.filter((worktree) => worktree === saved.worktree).length,
+    1,
+  );
+  assert.deepEqual(
+    fixture.writes.filter((write) => write.endsWith(":51")).sort(),
+    ["assignee:51", "label:51"],
+  );
+  assert.deepEqual([...fixture.dispatched].sort(), [51, 52]);
+  assert.deepEqual([...fixture.closures].sort(), [48, 51, 52]);
+  assert.equal(fixture.merged.size, 2);
+  assert.equal(
+    (await fixture.dependencies.codeHost.listPullRequests()).length,
+    2,
+  );
+});
+
+await test("cancellation before Worktree creation resumes the saved Reservation and ownership", async (t) => {
+  const fixture = await implementationRun(t);
+  const create = fixture.dependencies.gitWorkspace.createWorktree.bind(
+    fixture.dependencies.gitWorkspace,
+  );
+  fixture.dependencies.gitWorkspace.createWorktree = async () =>
+    fixture.controller.abort();
+  const first = await fixture.run();
+  assert.equal(first.summary.outcome, "cancelled");
+  const saved = await fixture.snapshot();
+  assert.equal(saved.phase, "reserved");
+  await assert.rejects(access(saved.worktree), { code: "ENOENT" });
+  fixture.dependencies.gitWorkspace.createWorktree = create;
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.operator.pause = async (message) => assert.fail(message);
+
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
+  assert.match(result.summary.tickets![0]!.detail, /CI-ready/u);
+  assert.ok(first.summary.runId);
+  assert.ok(result.summary.runId);
+  assert.notEqual(first.summary.runId, result.summary.runId);
+  const restored = await fixture.snapshot();
+  for (const key of [
+    "ownership_id",
+    "execution_id",
+    "worktree",
+    "branch",
+    "base",
+    "reservation",
+  ] as const)
+    assert.deepEqual(restored[key], saved[key]);
+  assert.equal(
+    fixture.state.events.filter((event) => event === "reserve").length,
+    1,
+  );
+  assert.equal(
+    fixture.state.events.filter((event) => event === "worktree").length,
+    1,
+  );
+  assert.equal(
+    fixture.state.events.filter((event) => event === "fetch").length,
+    1,
+  );
+  assert.equal(fixture.state.taskCount, 1);
+  assert.equal(
+    (await fixture.dependencies.codeHost.listPullRequests()).length,
+    1,
+  );
 });
 
 for (const boundary of ["Probe", "handoff"] as const) {

@@ -113,7 +113,7 @@ function parseBatch(
     saved.input_hash !== expected.inputHash ||
     !sameRepositoryName(saved.repository, expected.repository) ||
     saved.target_branch !== expected.targetBranch ||
-    !nonempty(saved.run_id) ||
+    !nonempty(saved.ownership_id) ||
     (saved.completed !== undefined && typeof saved.completed !== "boolean") ||
     (saved.documentation !== undefined &&
       (typeof saved.documentation !== "string" ||
@@ -200,7 +200,7 @@ export async function selectIssueBatch(
 ): Promise<{
   batch: number[];
   completedCheckpoint: boolean;
-  runId: string;
+  ownershipId: string;
   documentation?: string;
   scheduleDocumentation: () => Promise<string>;
   complete: () => Promise<void>;
@@ -237,7 +237,10 @@ export async function selectIssueBatch(
   const progress: BatchProgress = {
     checkpoint_version: checkpointVersion,
     run_scope: scope,
-    run_id: recorded?.run_id ?? context.runId,
+    ownership_id:
+      recorded && !recorded.completed
+        ? recorded.ownership_id
+        : context.ownershipId,
     ...ownership,
     tickets: batch,
     ...(recorded && !recorded.completed && recorded.documentation
@@ -251,7 +254,7 @@ export async function selectIssueBatch(
   return {
     batch,
     completedCheckpoint: recorded?.completed === true,
-    runId: recorded?.run_id ?? context.runId,
+    ownershipId: progress.ownership_id,
     ...(progress.documentation
       ? { documentation: progress.documentation }
       : {}),

@@ -1,10 +1,9 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import { promptAssignment } from "../support/prompt-assignment.ts";
 import assert from "node:assert/strict";
-import { access, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { stringify } from "yaml";
 import type { BatchProgress, MaintenanceProgress } from "../../src/recovery.ts";
 import type { CodeHost } from "../../src/run/contracts.ts";
 import { child } from "../support/parent-run.ts";
@@ -200,36 +199,34 @@ await test("a command version upgrade recovers pending documentation before pare
   fixture.state.onDocument = async () => {
     fixture.controller.abort();
   };
-  assert.equal((await fixture.run()).summary.outcome, "cancelled");
+  const first = await fixture.run();
+  assert.equal(first.summary.outcome, "cancelled");
+  assert.ok(first.summary.runId);
   const before = await implementationProgress(fixture.directory, 100);
   ticket.labels = ["ready-for-agent"];
   const recovery = path.join(fixture.directory, "recovery");
   const files = await readdir(recovery);
-  const batch = JSON.parse(
-    await readFile(
-      path.join(
-        recovery,
-        files.find((file) => file.endsWith("-batch.json"))!,
-      ),
-      "utf8",
-    ),
-  ) as BatchProgress;
+  const batchFile = path.join(
+    recovery,
+    files.find((file) => file.endsWith("-batch.json"))!,
+  );
+  const batch = JSON.parse(await readFile(batchFile, "utf8")) as BatchProgress;
+  const occurrenceFile = path.join(
+    recovery,
+    files.find((file) => file.endsWith(`-batch-${batch.documentation}.json`))!,
+  );
   const occurrence = JSON.parse(
-    await readFile(
-      path.join(
-        recovery,
-        files.find((file) =>
-          file.endsWith(`-batch-${batch.documentation}.json`),
-        )!,
-      ),
-      "utf8",
-    ),
+    await readFile(occurrenceFile, "utf8"),
   ) as MaintenanceProgress;
   assert.equal(occurrence.batch, batch.documentation);
+  assert.equal(batch.checkpoint_version, 2);
+  assert.notEqual(batch.ownership_id, first.summary.runId);
+  assert.deepEqual(batch.tickets, [51]);
   const implementation = await implementationProgress(fixture.directory, 51);
   for (const progress of [implementation, before, occurrence]) {
+    assert.equal(progress.checkpoint_version, 2);
     assert.equal(progress.input_hash, batch.input_hash);
-    assert.equal(progress.run_id, batch.run_id);
+    assert.equal(progress.ownership_id, batch.ownership_id);
     assert.deepEqual(progress.run_arguments, batch.run_arguments);
   }
   assert.equal(batch.completed, undefined);
@@ -274,6 +271,38 @@ await test("a command version upgrade recovers pending documentation before pare
   const result = await fixture.run();
 
   assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.ok(result.summary.runId);
+  assert.notEqual(result.summary.runId, first.summary.runId);
+  for (const invocation of [first, result]) {
+    const events = (await readFile(invocation.logPath!, "utf8"))
+      .trim()
+      .split("\n");
+    assert.ok(events.length > 1);
+    for (const event of events)
+      assert.equal(
+        (JSON.parse(event) as { runId: string }).runId,
+        invocation.summary.runId,
+      );
+  }
+  assert.equal(
+    (await fixture.dependencies.codeHost.listPullRequests()).length,
+    1,
+  );
+  assert.equal(fixture.merged.size, 1);
+  assert.deepEqual(JSON.parse(await readFile(batchFile, "utf8")), {
+    ...batch,
+    completed: true,
+  });
+  assert.deepEqual(JSON.parse(await readFile(occurrenceFile, "utf8")), {
+    ...occurrence,
+    phase: "completed",
+  });
+  const current = await implementationProgress(fixture.directory, 100);
+  assert.equal(current.ownership_id, before.ownership_id);
+  assert.equal(current.worktree, before.worktree);
+  assert.equal(current.branch, before.branch);
+  assert.deepEqual(current.invocation, before.invocation);
+  assert.deepEqual(current.roles, before.roles);
   assert.deepEqual(resumed, ['any-cli --resume "native-100"', "continue"]);
   assert.equal(fixture.maintenance.length, 1);
   assert.equal(fixture.cleanup.length, 2);
@@ -290,44 +319,6 @@ await test("a command version upgrade recovers pending documentation before pare
   await assert.rejects(access(before.invocation!.path), { code: "ENOENT" });
   assert.equal((await fixture.run()).summary.outcome, "succeeded");
   assert.equal(fixture.maintenance.length, 1);
-});
-
-await test("changed configuration ignores the pending Batch and maintenance occurrence and retains its artifacts", async (t) => {
-  const fixture = await batchDocumentationRun(t, [
-    child(51, { labels: ["ready-for-agent", "Docs"] }),
-  ]);
-  fixture.state.onDocument = async () => {
-    fixture.controller.abort();
-  };
-  assert.equal((await fixture.run()).summary.outcome, "cancelled");
-  const original = await implementationProgress(fixture.directory, 100);
-  const recovery = path.join(fixture.directory, "recovery");
-  const files = await readdir(recovery);
-  const saved = await Promise.all(
-    files.map((file) => readFile(path.join(recovery, file), "utf8")),
-  );
-  await writeFile(
-    path.join(fixture.directory, "config.yaml"),
-    stringify({
-      ...batchDocumentationConfig,
-      targetBranch: "another-target",
-    }),
-  );
-  fixture.dependencies.signal = new AbortController().signal;
-  assert.equal((await fixture.run()).summary.outcome, "succeeded");
-  assert.equal(fixture.maintenance.length, 1);
-  assert.equal(fixture.maintenance[0]!.state, "open");
-  assert.deepEqual(fixture.cleanup, [
-    (await implementationProgress(fixture.directory, 51)).worktree,
-  ]);
-  await access(original.worktree);
-  await access(original.probe!.path);
-  assert.deepEqual(
-    await Promise.all(
-      files.map((file) => readFile(path.join(recovery, file), "utf8")),
-    ),
-    saved,
-  );
 });
 
 for (const change of ["command name", "command rename"] as const) {

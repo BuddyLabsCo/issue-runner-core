@@ -76,6 +76,7 @@ export function validateReviewContext(
   if (progress.reviews === undefined) {
     if (
       ![
+        "reserved",
         "worktree_created",
         "implementing",
         "implementation_completed",

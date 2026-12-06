@@ -126,7 +126,7 @@ async function executeStandalone(
     repository,
     targetBranch: summary.targetBranch,
     documentation: input.documentation === true,
-    runId: context.runId,
+    ownershipId: context.ownershipId,
     inputHash: context.inputHash,
     now: context.clock.now().getTime(),
     scope: context.scope,
@@ -239,6 +239,7 @@ async function executeStandalone(
   };
   let tabs: ReturnType<typeof executionTerminal> | undefined;
   const stageInput = (progress: ImplementationProgress): IssueStageContext => ({
+    runId: context.runId,
     loaded,
     progress,
     ticket: selected.ticket,
@@ -439,7 +440,7 @@ async function executeStandalone(
     run_scope: context.scope,
     ...(input.documentation ? { purpose: "documentation" } : {}),
     ...(started.reservation ? { reservation: started.reservation } : {}),
-    run_id: context.runId,
+    ownership_id: context.ownershipId,
     run_arguments: context.runArguments,
     input_hash: context.inputHash,
     execution_id: executionId,
@@ -448,7 +449,7 @@ async function executeStandalone(
     ticket: number,
     target_branch: summary.targetBranch,
     worktree: path.join(root, "worktrees", executionId, `ticket-${number}`),
-    branch: `issue-runner/${context.runId}/ticket-${number}`,
+    branch: `issue-runner/${context.ownershipId}/ticket-${number}`,
     base: await input.fetchBase(),
     phase: "reserved",
     roles: {},

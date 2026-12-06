@@ -9,7 +9,7 @@ import type {
 } from "./run/contracts.ts";
 import type { RunScope } from "./run/scope.ts";
 
-export const checkpointVersion = 1;
+export const checkpointVersion = 2;
 
 export function sameRepositoryName(value: unknown, expected: string): boolean {
   return (
@@ -102,7 +102,7 @@ export interface ImplementationProgress extends StageProgress<PRExecutionResult>
   purpose?: "documentation";
   noChangeClosure?: "pending" | "completed";
   noChange?: NoChangeProgress;
-  run_id: string;
+  ownership_id: string;
   run_arguments: readonly string[];
   input_hash: string;
   execution_id: string;
@@ -210,7 +210,7 @@ export interface RepairProgress extends StageProgress<ExecutionResult> {
 export interface BatchProgress {
   checkpoint_version: typeof checkpointVersion;
   run_scope: RunScope;
-  run_id: string;
+  ownership_id: string;
   run_arguments: readonly string[];
   input_hash: string;
   repository: string;
@@ -223,7 +223,7 @@ export interface BatchProgress {
 export interface MaintenanceProgress {
   checkpoint_version: typeof checkpointVersion;
   run_scope: RunScope;
-  run_id: string;
+  ownership_id: string;
   run_arguments: readonly string[];
   input_hash: string;
   repository: string;
