@@ -193,7 +193,7 @@ export interface PlatformAdapter {
 
 - Validate handle ownership and working directory support before operations. Target the Session identified by its handle.
 - Core serializes input per Session, while independent Sessions run concurrently.
-- Core does not wait for `input_ready` to submit Handoff corrections. Adapter delivers ordinary messages without treating them as approval or an answer to a pending Agent question.
+- Adapter submits ordinary messages without answering pending Agent questions or granting approvals.
 - Check the bound signal before new automatic operations. Revocation stops further input. Keep the input queue until the submission settles. Explicit cleanup may still target the same owned handle.
 - The two optional methods are independent.
 
@@ -201,13 +201,13 @@ export interface PlatformAdapter {
 
 Adapter manages resources before returning a Session Handle and throws `Error` on failure with any retained resource details. Core records errors and applies recovery policy, pausing on uncertain launch or submission outcomes.
 
-When `sendMessage` fails, Core cannot assume the message was not delivered. Preserve the Session, Assignment, current Handoff path, and consumed budgets. Do not automatically resend. Open a Core Pause with these actions:
+Uncertain `sendMessage` delivery opens a Pause; never automatically resend.
 
-- `continue`: The operator has confirmed delivery. Resume Handoff observation without resending the message.
-- `retry`: The operator has confirmed non-delivery. Attempt the same message with a fresh Message ID.
-- `cancel`: Cancel the Run and retain recovery evidence.
+- `continue`: Confirmed delivery; resume observation.
+- `retry`: Confirmed non-delivery; resend with a fresh Message ID.
+- `cancel`: Cancel the Run and retain evidence.
 
-If delivery remains uncertain, leave the Pause unresolved. Before continuing or retrying, check the current Handoff. Accept a valid result without sending another message. Revoke pending automatic input on cancellation or Session failure.
+Leave unresolved delivery paused. Recheck Handoff before either action; accept a valid result without resending.
 
 ## Optional capabilities
 
@@ -220,11 +220,10 @@ export type AgentEvent =
 ```
 
 - Subscribe before dispatch. Adapter observes the Session throughout the subscription, reconciles interruptions, and pushes current events in order.
-- `input_ready` signals a finished execution that can accept another ordinary prompt. Do not emit it while the Agent awaits approval, an answer, or any other external input. Adapter handles those requests through the platform and Supervisor AI. Core continues observing Handoff.
-- Do not emit duplicate or stale readiness events for an earlier execution after a new message supersedes it. Core ignores events from revoked Sessions and readiness events without an active Assignment.
-- On `input_ready`, Core checks the current Assignment's Handoff and applies the recovery policy below.
-- On unexpected `session_closed`, fail the affected Issue and retain its recovery evidence, even if a Handoff is unprocessed. Do not automatically resume or restart the Session. Healthy sibling Issues continue; a failed Batch prevents subsequent Batches from starting.
-- If event subscription is absent, continue Handoff observation, correction, and manual control without Agent-state polling. If a provided subscription fails to establish, fail the affected Issue.
+- Adapter suppresses duplicate or stale readiness events and `input_ready` while the Agent awaits external input. Adapter handles intervention through the platform and Supervisor AI.
+- Core ignores stale Session events and readiness without a live Assignment. Only missing-Handoff recovery requires `input_ready`; acceptance and correction do not.
+- Unexpected `session_closed` (even with pending Handoff) or failed subscription setup fails the Issue. Preserve evidence without restarting; let healthy siblings finish and stop subsequent Batches.
+- Without subscription support, keep Handoff observation and correction. Do not poll Agent state.
 
 ### Core notifications
 
@@ -281,8 +280,7 @@ export type CoreNotification =
 ```
 
 - Adapter decides when to wake the Supervisor. The Supervisor queries full progress and final results through MCP.
-- Every Pause notification includes the complete `PauseDetails`, including the Core-determined `allowedActions`. The `message` and `reason` explain the intervention and the conditions for choosing an action. Core permits `continue` only when it can safely proceed without repeating the affected operation or bypassing required results or verification.
-- For uncertain message delivery, `operation` identifies `sendMessage`; the Pause explains the distinction between `continue` and `retry`. Other Pause action sets retain their existing workflow rules pending the control design decision.
+- Each Pause includes Core-determined `allowedActions` and an explanation of when to choose them. Allow `continue` only when no required result or verification is bypassed.
 - Initiate asynchronous deliveries in emission order. Report delivery failures separately.
 - CLI displays actionable errors, Pause prompts, and control results. Terminal progress and result output are refined in #477.
 
@@ -316,7 +314,7 @@ platformAdapter: {} # Adapter-owned settings; opaque to Core.
 ```
 
 - Preserve role selection and the rest of Project configuration.
-- Both limits are nonnegative integers, default to three, and apply independently. Zero disables the corresponding automatic messages. Neither policy uses a retry delay or backoff. Preserve non-Agent `operationRetry` and `operationRetryDelay`.
+- Limits are independent nonnegative integers; zero disables automatic attempts. No recovery delay or backoff. Non-Agent retries remain unchanged.
 - Users specify Provider, model, effort, and launch arguments in commands. Adapter executes the command using its platform format.
 
 ## Core Control API and MCP
@@ -495,22 +493,11 @@ sequenceDiagram
 
 #### Assignment recovery policy
 
-Core owns the recovery prompts and Handoff validation for every Assignment, including a Session Probe. Probe and business Assignments have independent budgets.
+- Core owns recovery and correction prompts. Recovery retains the Handoff path; correction supersedes it. Recheck Handoff before dispatch; never send both messages for one ended execution.
+- Persist consumed budgets before submission, separately per Assignment (including Probe). Resume and correction do not reset them.
+- Exhaustion opens a Core Pause; recreate it on matching reruns. Only explicit `retry` resets the exhausted budget (one attempt if the limit is zero).
 
-| Current Handoff | Trigger | Core action |
-| --- | --- | --- |
-| Valid | File observation or event | Accept through the existing validation and completion flow. |
-| Invalid | New file publication, with or without events | Send specific correction feedback without waiting for `input_ready`. |
-| Missing | Valid `input_ready` | Ask the Agent to continue unfinished work and publish the current Handoff. |
-| Missing | No lifecycle event | Keep waiting; do not send periodic reminders. |
-
-Corrections and recovery messages retain the Assignment ID and Session. Each submission has a fresh Message ID. Recovery retains the active Handoff path; correction allocates a new path and supersedes the rejected one. Ignore superseded files and unchanged rejected publications. Preserve the Handoff schema and independent verification of Git evidence, findings, and native identity.
-
-Coordinate file observation and event handling with serialized Session input. Recheck the active Assignment, current Handoff, and cancellation state before dispatch. One ended execution cannot trigger both a correction and a missing-Handoff recovery. Accept a valid Handoff without waiting for an event. Do not use recovery prompts to replay the business task or bypass approvals, workflow constraints, or verification.
-
-Persist consumed recovery and correction counts before automatic submission. Do not reset either count on correction, Session resume, or a matching Run rerun. After an interrupted Run, reconcile the current Handoff before submitting the existing continuation prompt to the exact saved conversation. Continuation does not consume either budget. Preserve uncertain submission evidence and do not blindly replay an unconfirmed prompt.
-
-When another recovery or correction is needed but its budget is exhausted, use the existing Core Pause mechanism. Retain the active path and evidence. A matching rerun restores the exhausted budget and recreates the unresolved Pause, rather than restoring a stale Pause ID. Do not automatically resolve a Pause on Handoff publication. An explicit `retry` resets the exhausted budget and rechecks the Handoff before sending another message. With a zero limit, `retry` authorizes one attempt without enabling automatic attempts. Preserve existing cancellation and permitted skip behavior. The control decision defines Pause scope and queue rules.
+See the [Core-owned recovery decision](https://github.com/BuddyLabsCo/issue-runner-core/issues/475) for detailed behavior and regression requirements.
 
 ### Pause and notification
 
