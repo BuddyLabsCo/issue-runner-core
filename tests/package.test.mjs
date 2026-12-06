@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -9,6 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +94,8 @@ await test("built artifacts work in isolated consumer and npm global installatio
     "dist/cli.js",
     "dist/cli-entry.js",
     "dist/cli-entry.d.ts",
+    "dist/adapter.js",
+    "dist/adapter.d.ts",
     "dist/terminal.js",
     "dist/terminal.d.ts",
     "dist/prompts/implement.js",
@@ -121,6 +125,7 @@ await test("built artifacts work in isolated consumer and npm global installatio
   ])
     assert.ok(statSync(join(installed, file)).isFile(), file);
   assert.ok(!readdirSync(installed).includes("tests"));
+  assert.ok(!readdirSync(installed).includes("src"));
   assert.ok(
     !readdirSync(join(installed, "docs")).includes("configuration.md"),
     "configuration guidance ships in templates/config.yaml",
@@ -136,7 +141,11 @@ await test("built artifacts work in isolated consumer and npm global installatio
       manifest.exports &&
       typeof manifest.exports === "object",
   );
-  assert.deepEqual(Object.keys(manifest.exports), ["./terminal", "./cli"]);
+  assert.deepEqual(Object.keys(manifest.exports), [
+    "./adapter",
+    "./terminal",
+    "./cli",
+  ]);
   assert.ok(!("bin" in manifest));
   assert.ok("engines" in manifest);
   assert.equal(
@@ -171,6 +180,58 @@ await test("built artifacts work in isolated consumer and npm global installatio
     { cwd: consumer, encoding: "utf8", timeout: 30_000 },
   );
   assert.equal(output.trim(), "terminal contract v2");
+
+  await t.test(
+    "installed Adapter v1 consumer supports all capability combinations",
+    () => {
+      copyFileSync(
+        new URL("./fixtures/adapter-consumer.mts", import.meta.url),
+        join(consumer, "adapter-consumer.mts"),
+      );
+      runNode(
+        [
+          createRequire(import.meta.url).resolve("typescript/bin/tsc"),
+          "--strict",
+          "--exactOptionalPropertyTypes",
+          "--target",
+          "ES2022",
+          "--module",
+          "NodeNext",
+          "--moduleResolution",
+          "NodeNext",
+          "--outDir",
+          "adapter-output",
+          "adapter-consumer.mts",
+        ],
+        consumer,
+      );
+      runNode(
+        [
+          "--input-type=module",
+          "--eval",
+          `
+        import assert from "node:assert/strict";
+        import * as contract from "issue-runner-core/adapter";
+        import { adapters } from "./adapter-output/adapter-consumer.mjs";
+        assert.deepEqual(Object.keys(contract), ["adapterContractVersion"]);
+        assert.equal(contract.adapterContractVersion, 1);
+        await assert.rejects(import("issue-runner-core/adapter/testing"),
+          { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+        for (const [name, module] of Object.entries(adapters)) {
+          assert.equal(module.contractVersion, 1);
+          const adapter = await module.createPlatformAdapter({});
+          for (const method of ["startSession", "resumeSession", "sendMessage", "closeSession", "dispose"])
+            assert.equal(typeof adapter[method], "function");
+          assert.equal(typeof adapter.subscribeSessionEvents === "function", name === "events" || name === "both");
+          assert.equal(typeof adapter.onCoreNotification === "function", name === "notifications" || name === "both");
+          await adapter.dispose();
+        }
+      `,
+        ],
+        consumer,
+      );
+    },
+  );
 
   await testTerminalCommand(t, {
     consumer,
