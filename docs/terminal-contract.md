@@ -211,7 +211,7 @@ export type AgentEvent =
   | { type: "input_ready" }; // Execution ended; Agent can accept another ordinary prompt.
 ```
 
-- Subscribe before dispatch. Adapter observes the Session throughout the subscription, reconciles interruptions, and pushes current, deduplicated events in order.
+- Subscribe before dispatch. Adapter observes the Session throughout the subscription, reconciles interruptions, and pushes current events in order.
 - On `input_ready`, Core checks the current Assignment's Handoff and applies its recovery policy.
 - Adapter handles Agent requests for intervention through the platform and Supervisor AI. Core continues observing Handoff.
 
