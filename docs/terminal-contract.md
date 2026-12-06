@@ -34,7 +34,7 @@ export type RunId = string; // Unique per live CLI invocation, including restart
 export type ExecutionId = string; // One Issue execution within a Run.
 export type AssignmentId = string; // Core request with an expected Handoff.
 export type MessageId = string; // Unique Core message submission.
-export type PauseId = string; // Unique unresolved intervention.
+export type PauseId = string; // Unique per Pause, never reused within a Run.
 export type NativeSessionReference = string; // Persistable native conversation ID.
 export type SessionHandle = object; // Adapter-owned live target held in memory.
 
@@ -55,7 +55,7 @@ export interface RunIdentity {
   project: string;
   repository: string;
   selection: RunSelection;
-  targetBranch: string;
+  targetBranch?: string; // Omit until resolved during Run initialization.
   autoMerge: boolean;
   startedAt: string; // ISO 8601 UTC.
 }
@@ -337,16 +337,25 @@ export interface IssueStatus {
 export interface LiveRun {
   run: RunIdentity;
   state: "running"
-    | "paused" // Run-wide intervention; local Issue Pauses remain in pauses.
+    | "paused" // Any unresolved Run-wide Pause; Issue Pauses do not change state.
     | "cancelling"
     | "completed";
 }
 
+export interface RetainedEvidence {
+  issueNumber?: number;
+  executionId?: ExecutionId;
+  recordedBranches: readonly string[];
+  worktrees: readonly string[];
+  paths: readonly string[]; // Retained checkpoint, Handoff, and other evidence paths.
+}
+
 // Current progress and final results in one snapshot.
 export interface RunStatus extends LiveRun {
-  issues: readonly IssueStatus[]; // All planned Issues, including pending, active, and completed.
-  pauses: readonly PauseDetails[]; // Active and queued unresolved Pauses.
+  issues: readonly IssueStatus[]; // All known planned, active, and finished Issues.
+  pauses: readonly PauseDetails[]; // Unresolved Pauses in CLI FIFO order.
   logPath?: string;
+  retainedEvidence?: readonly RetainedEvidence[]; // Final recovery resource report.
   outcome?: RunOutcome; // Final Run result.
   finishedAt?: string; // ISO 8601 UTC.
   failure?: ErrorDetail;
@@ -360,19 +369,19 @@ export interface RunStatus extends LiveRun {
 interface RunControl {
   readonly runId: RunId;
   getStatus(): Promise<RunStatus>; // Read-only current snapshot.
-  // Check current identity, active state, and legal action atomically.
-  // The first valid response consumes the active Pause.
+  // Atomically validate identity, unresolved state, and legal action.
+  // The first valid response consumes the specified Pause.
   respondToPause(
     pauseId: PauseId, action: PauseAction,
   ): Promise<void>;
-  // Cancel an active Run and exit after cleanup, or exit a completed Run.
+  // Accept cancellation and exit after cleanup, or exit a completed Run.
   end(): Promise<void>;
 }
 ```
 
-- Proposed FIFO policy: inspect queued Pauses and respond to the active Pause. Each Pause carries its own scope.
-- Preserve existing CLI key mappings.
-- Completed Runs expose their final snapshot until a key press or `endRun`. Core validates control operations and throws `Error` on invalid requests.
+- CLI displays one Pause at a time (FIFO); MCP can respond to any unresolved Pause. Each blocks new work in its scope.
+- `getStatus` returns a consistent snapshot of known work. `respondToPause` acknowledges acceptance, not action completion.
+- Cancellation invalidates all Pauses. `endRun` idempotently requests exit after cleanup. Completed Runs remain queryable until a key press or `endRun`.
 
 ### MCP startup and tools
 
@@ -403,12 +412,20 @@ export interface McpTools {
   getRunStatus(input: { runId: RunId }): Promise<RunStatus>; // Progress, Pauses, and results.
   respondToPause(input: {
     runId: RunId; pauseId: PauseId; action: PauseAction;
-  }): Promise<void>;
+  }): Promise<void>; // Accept one decision for an unresolved Pause.
   endRun(input: { runId: RunId }): Promise<void>; // Acknowledge before shutting down the Run.
 }
 ```
 
-MCP returns tool errors for failed operations.
+MCP returns tool errors with `ErrorDetail` (`code` and `message`) for failed control requests. Successful write operations return no additional result. A control error does not itself change the Run outcome.
+
+| Control error code | Meaning |
+| --- | --- |
+| `RUN_NOT_FOUND` | Run does not exist or has exited. |
+| `PAUSE_NOT_FOUND` | Pause does not exist, has been resolved, or is invalid. |
+| `ACTION_NOT_ALLOWED` | The specified action is not allowed for this Pause. |
+| `RUN_CANCELLING` | Run is cancelling and rejects Pause responses. |
+| `RUN_COMPLETED` | Run has finished and rejects Pause responses. |
 
 ### Local Run discovery
 
@@ -422,6 +439,8 @@ flowchart TD
 ```
 
 Bind each Run to an available loopback port. Protect registry credentials with OS-user access controls and validate authorization, compatibility, and Run ID on every connection. Registry and HTTP schemas are separate design work.
+
+Register the Run once its Control API is ready, before workflow initialization can require a Pause. Report validation errors that precede Run creation through CLI.
 
 ## Lifecycle and failure flows
 
@@ -500,7 +519,7 @@ sequenceDiagram
     else Human responds
         CLI->>Core: respondToPause(pauseId, action)
     end
-    Core->>Core: Validate and consume active Pause
+    Core->>Core: Validate and consume specified unresolved Pause
 ```
 
 ### Stage exit and Run disposal
@@ -523,7 +542,7 @@ sequenceDiagram
     opt Notification capability available
         Core->>Adapter: onCoreNotification(process: run_completed)
     end
-    opt Interactive completion
+    opt No exit requested
         Core->>Core: Display Press any key to exit
         Note over Core: MCP remains available
         Core->>Core: Await key press or endRun
