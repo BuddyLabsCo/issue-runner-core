@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import type { LoadedProject } from "../config.ts";
 import {
   checkpointVersion,
+  executionCheckpointPath,
   sameRepositoryName,
   type ImplementationProgress,
 } from "../recovery.ts";
@@ -68,12 +69,13 @@ export function recoverIssue(
         await restartUnrecoverable(
           context.operator,
           `Issue #${number}`,
+          error.message,
           context.signal,
         );
-        const file = path.join(
+        const file = executionCheckpointPath(
           loaded.directory,
-          "recovery",
-          `${context.inputHash}-${number}.json`,
+          context.inputHash,
+          number,
         );
         const archive = `${file}.${randomUUID()}.retained`;
         // Keep recovery ownership until the replacement saves its first checkpoint.
@@ -98,6 +100,7 @@ export function recoverIssue(
 export async function restartUnrecoverable(
   operator: OperatorIO,
   scope: string,
+  reason: string,
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
@@ -107,6 +110,9 @@ export async function restartUnrecoverable(
     const response = await operator.pause(
       `Enter to restart the entire ${scope}, or q to exit Runner.`,
       signal,
+      scope.startsWith("Issue #") ? "" : undefined,
+      false,
+      { action: "restart", operation: "restart_unrecoverable", reason },
     );
     signal?.throwIfAborted();
     if (response === "q" || response === null)
@@ -127,7 +133,7 @@ export function recoveringRead(input: {
     return input.read(operation, target, action, {
       operator: input.operator,
       ...(progress &&
-      operation !== "save_implementation_checkpoint" &&
+      settings?.gateExemption !== "persistence" &&
       settings?.retry !== "never"
         ? {
             recovery: {

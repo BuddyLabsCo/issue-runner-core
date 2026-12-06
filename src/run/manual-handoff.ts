@@ -183,10 +183,11 @@ export async function reopenPrimaryTab(
     }
     if (!context.signal?.aborted) {
       const response = await context.operator.pause(
-        "Manual takeover failed. Enter to retain the PR and Worktree without takeover, or q to exit Runner. No Session will be reopened automatically.",
+        "Manual takeover failed. c to retain the PR and Worktree without takeover, or q to exit Runner. No Session will be reopened automatically.",
         context.signal,
         undefined,
         false,
+        { action: "continue", operation: "manual_takeover" },
       );
       if (response === "q" || response === null)
         throw new OperatorCancelled("operator cancelled");

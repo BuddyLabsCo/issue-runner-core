@@ -34,7 +34,7 @@ export async function publishImplementation(
     context: RunContext;
     codeHost: CodeHost;
     read: ReadOperation;
-    persistDispatch: () => Promise<void>;
+    persistDispatch: () => undefined;
     autoMerge: boolean;
     observedConflict?: boolean;
   },
@@ -230,6 +230,8 @@ export async function publishImplementation(
           context.operator,
           "Pull Request creation outcome is uncertain and no exact match exists. Confirm remote state before retrying creation.",
           context.signal,
+          false,
+          { operation: "publish_pull_request" },
         );
         await verify();
         const delayed = matchPublication(
@@ -358,6 +360,13 @@ export async function publishImplementation(
           pending,
           checksDeadline,
           advance: context.advance,
+          admissionRevision: () =>
+            context.confirmations?.admissionRevision ?? 0,
+          observeChecks: async () => {
+            const observation = await observeHead();
+            await stopIfMerged(observation);
+            return observation.checks;
+          },
           persistDispatch: input.persistDispatch,
         });
         if (decision === "refresh") continue;
@@ -393,6 +402,8 @@ export async function publishImplementation(
           ? `GitHub Actions rerun ${rerun.runId} timed out waiting for required checks.`
           : "Required checks timed out.",
         context.signal,
+        false,
+        { operation: "observe_required_checks" },
       );
       publication.checksStartedAt = context.clock.now().getTime();
       publication.checksDeadline = checksDeadline();

@@ -5,7 +5,9 @@ import type { LoadedProject } from "../config.ts";
 import { integrateImplementation } from "./integration.ts";
 import {
   checkpointVersion,
+  executionCheckpointPath,
   saveProgress,
+  saveDispatchProgress,
   type ImplementationProgress,
 } from "../recovery.ts";
 import { runIssueStage, type IssueStageContext } from "../agent/stage.ts";
@@ -29,14 +31,10 @@ import type { TicketReport } from "./report.ts";
 import { runWithManualHandoff, type ManualHandoff } from "./manual-handoff.ts";
 import { hasOpenBlocker, readChildren } from "./discovery.ts";
 import { startIssue } from "./issue-start.ts";
+import { scopeIssue } from "./pause-context.ts";
 import { completeNoChange } from "./no-change.ts";
 import type { ReadOperation } from "./discovery.ts";
-import {
-  OperationStopped,
-  OperatorCancelled,
-  RunFault,
-  scopeOperator,
-} from "./operations.ts";
+import { OperationStopped, OperatorCancelled, RunFault } from "./operations.ts";
 
 export async function runStandalone(input: {
   number: number;
@@ -56,7 +54,11 @@ export async function runStandalone(input: {
     complete: () => Promise<RunSummary>,
   ) => void;
 }): Promise<RunSummary> {
-  return runWithManualHandoff(input, executeStandalone);
+  try {
+    return await runWithManualHandoff(scopeIssue(input), executeStandalone);
+  } finally {
+    input.context.confirmations?.invalidateIssue(input.number);
+  }
 }
 
 async function executeStandalone(
@@ -68,15 +70,7 @@ async function executeStandalone(
   const { number, loaded, tracker, summary } = input;
   const purpose = input.documentation ? "documentation" : "implement";
   let execution: ImplementationProgress | undefined;
-  const context = {
-    ...input.context,
-    operator: scopeOperator(
-      input.context.operator,
-      input.documentation ? undefined : `Issue #${number}`,
-      () =>
-        `Issue #${number} ${execution?.phase ?? purpose}${execution?.publication ? ` publication ${execution.publication.phase}` : ""}`,
-    ),
-  };
+  const context = input.context;
   const read = recoveringRead({
     read: input.read,
     current: () => execution,
@@ -94,6 +88,7 @@ async function executeStandalone(
       "inspect_implementation",
       `ticket:${number}`,
       () => context.git.inspect(progress),
+      { gateExemption: "observation" },
     );
     const verified = verifyHandoffWorkspace(progress, evidence, result);
     if (
@@ -106,17 +101,21 @@ async function executeStandalone(
     progress.pr_body = result.pr_body;
     return verified;
   };
-  const progressFile = path.join(
+  const progressFile = executionCheckpointPath(
     root,
-    "recovery",
-    `${context.inputHash}-${input.documentation ? "document-" : ""}${number}.json`,
+    context.inputHash,
+    number,
+    input.documentation,
   );
   // Cancellation must still retain known unsent work in the local checkpoint.
   const persist = (progress: ImplementationProgress) =>
     context.signal?.aborted
       ? saveProgress(progressFile, progress)
-      : read("save_implementation_checkpoint", `ticket:${number}`, () =>
-          saveProgress(progressFile, progress),
+      : read(
+          "save_implementation_checkpoint",
+          `ticket:${number}`,
+          () => saveProgress(progressFile, progress),
+          { gateExemption: "persistence" },
         );
   if (existsSync(progressFile)) context.retained?.set(progressFile, undefined);
   const restored = await restoreExecution({
@@ -251,6 +250,7 @@ async function executeStandalone(
         `close_${progress.phase.replace("_completed", "")}_tab`,
         `ticket:${number}`,
         close,
+        { gateExemption: "cleanup" },
       ),
     onPrimaryTab: (open) => {
       handoff.primaryTabOpen = open;
@@ -272,7 +272,7 @@ async function executeStandalone(
       context,
       codeHost: input.codeHost,
       read,
-      persistDispatch: () => saveProgress(progressFile, progress),
+      persistDispatch: () => saveDispatchProgress(progressFile, progress),
       autoMerge: input.autoMerge,
       observedConflict: conflict,
     });

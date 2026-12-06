@@ -18,8 +18,13 @@ import type {
 } from "./run/contracts.ts";
 import type { CliOptions } from "./cli-entry.ts";
 import { runProject, type RunOptions, type RunSummary } from "./run/run.ts";
+import { TerminalConfirmations } from "./run/confirmations.ts";
 import { renderRunReport } from "./run/report.ts";
-import { OperatorCancelled, supervisedAuditWrite } from "./run/operations.ts";
+import {
+  OperatorCancelled,
+  serializeOperator,
+  supervisedAuditWrite,
+} from "./run/operations.ts";
 
 export interface CliDependencies extends CliOptions {
   launchDirectory: string;
@@ -29,6 +34,7 @@ export interface CliDependencies extends CliOptions {
   codeHost?: CodeHost;
   gitWorkspace?: GitWorkspace;
   signal?: AbortSignal;
+  onPauseControl?(control: TerminalConfirmations): void;
 }
 
 export interface CliResult {
@@ -223,6 +229,7 @@ export async function executeRun(
   let summary: RunSummary | undefined;
   let runId: string | undefined;
   let adapter: PlatformAdapter | undefined;
+  let confirmations: TerminalConfirmations | undefined;
   let finished = false;
   let disposed = false;
   const dispose = async () => {
@@ -310,11 +317,26 @@ export async function executeRun(
       parentTicket,
       liveRunId,
     );
-    await supervisedAuditWrite(
-      () => audit.create(),
+    const controller = new AbortController();
+    const signal = AbortSignal.any([
+      controller.signal,
+      ...(dependencies.signal ? [dependencies.signal] : []),
+    ]);
+    confirmations = new TerminalConfirmations(
       dependencies.operator,
-      dependencies.signal,
+      signal,
+      liveRunId,
+      () => controller.abort(new OperatorCancelled("operator cancelled")),
     );
+    const operator = serializeOperator(
+      dependencies.operator,
+      controller,
+      signal,
+      confirmations,
+      { clock, logPath: audit.path },
+    );
+    dependencies.onPauseControl?.(confirmations);
+    await supervisedAuditWrite(() => audit.create(), operator, signal);
     logPath = audit.path;
     const runSummary = await runProject(
       options,
@@ -326,34 +348,37 @@ export async function executeRun(
         runId: liveRunId,
         runArguments: [...argv],
         clock,
-        operator: dependencies.operator,
+        operator,
+        controller,
+        confirmations,
         git: dependencies.gitWorkspace ?? new LocalGitWorkspace(),
         adapter: instance,
-        ...(dependencies.signal === undefined
-          ? {}
-          : { signal: dependencies.signal }),
+        signal,
       },
     );
     summary = runSummary;
     targetBranch = runSummary.targetBranch;
-    if (!dependencies.signal?.aborted)
-      await supervisedAuditWrite(
-        () =>
-          audit.append({
-            timestamp: clock.now().toISOString(),
-            runId: liveRunId,
-            project,
-            parentTicket: runSummary.parentTicket,
-            phase: "complete",
-            operation: "run",
-            target: runSummary.targetBranch,
-            attempt: 1,
-            result: runSummary.outcome,
-            error: null,
-          }),
-        dependencies.operator,
-        dependencies.signal,
+    const writeFinal = () =>
+      audit.append({
+        timestamp: clock.now().toISOString(),
+        runId: liveRunId,
+        project,
+        parentTicket: runSummary.parentTicket,
+        phase: "complete",
+        operation: "run",
+        target: runSummary.targetBranch,
+        attempt: 1,
+        result: runSummary.outcome,
+        error: null,
+      });
+    if (!signal.aborted)
+      await supervisedAuditWrite(writeFinal, operator, signal);
+    else if (!dependencies.signal?.aborted) {
+      // Cancellation or a shared fault has invalidated all further Pauses.
+      await writeFinal().catch((error: unknown) =>
+        operator.write(`Final audit write failed: ${String(error)}`),
       );
+    }
     dependencies.operator.write(renderRunReport(runSummary));
     return {
       exitCode: ["succeeded", "no_work"].includes(runSummary.outcome) ? 0 : 1,
@@ -381,6 +406,7 @@ export async function executeRun(
     );
     return { exitCode: 1, summary: failed, logPath };
   } finally {
+    confirmations?.finish();
     finished = true;
     await dispose();
   }

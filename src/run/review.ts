@@ -211,6 +211,7 @@ export async function reviewImplementation(
             "inspect_review",
             `ticket:${progress.ticket}`,
             () => input.git.inspect(progress),
+            { gateExemption: "observation" },
           );
           verifyWorkspace(progress, evidence, handoff);
           return result;
@@ -250,8 +251,11 @@ export async function reviewImplementation(
           const fixBase = { ...progress, base: round.head };
           const verified = verifyHandoffWorkspace(
             fixBase,
-            await read("inspect_review_fix", `ticket:${progress.ticket}`, () =>
-              input.git.inspect(fixBase),
+            await read(
+              "inspect_review_fix",
+              `ticket:${progress.ticket}`,
+              () => input.git.inspect(fixBase),
+              { gateExemption: "observation" },
             ),
             result,
           );
@@ -261,6 +265,7 @@ export async function reviewImplementation(
               "inspect_accumulated_fixes",
               `ticket:${progress.ticket}`,
               () => input.git.inspect(progress),
+              { gateExemption: "observation" },
             ),
             { ...handoff, commits: [...handoff.commits, ...verified.commits] },
           );
@@ -290,5 +295,6 @@ export async function reviewImplementation(
         await rm(`${round.findings}.tmp`, { force: true });
       }
     },
+    { gateExemption: "cleanup" },
   );
 }

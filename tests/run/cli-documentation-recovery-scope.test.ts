@@ -43,7 +43,17 @@ await test("completed documentation from another Run cannot satisfy a Batch clos
     ownership_id: "another-run",
   });
   await writeFile(occurrenceFile, unrelated);
+  let control!: import("../../src/run/confirmations.ts").TerminalConfirmations;
+  Object.assign(fixture.dependencies, {
+    onPauseControl(value: typeof control) {
+      control = value;
+    },
+  });
   fixture.dependencies.operator.pause = async (message) => {
+    assert.match(
+      control.pauses[0]!.reason.message,
+      /invalid documentation maintenance checkpoint/u,
+    );
     assert.equal(
       message,
       "[Operator Pause] the current Documentation Maintenance occurrence: Enter to restart the entire Documentation Maintenance occurrence, or q to exit Runner.",

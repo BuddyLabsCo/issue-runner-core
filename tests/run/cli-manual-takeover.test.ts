@@ -75,7 +75,7 @@ for (const scenario of [
         return "q";
       }
       assert.match(message, /Manual takeover failed/);
-      return scenario === "unsupported-response" && pauses === 1 ? "s" : "";
+      return scenario === "unsupported-response" && pauses === 1 ? "s" : "c";
     };
     const result = await executeCli(implementationCommand, {
       ...fixture.dependencies,
@@ -267,7 +267,7 @@ await test("manual takeover retains an owned Session when subscription transfer 
   const released = deferred<void>();
   const closed: object[] = [];
   const reference = "verified-native";
-  fixture.dependencies.operator.pause = async () => "";
+  fixture.dependencies.operator.pause = async () => "c";
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const running = executeCli(implementationCommand, {
     ...fixture.dependencies,

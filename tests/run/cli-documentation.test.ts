@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access } from "node:fs/promises";
 import test from "node:test";
 import { documentationRun } from "../support/documentation-run.ts";
+import { validConfig } from "../support/cli-project.ts";
 import { publish } from "../support/implementation-run.ts";
 
 const noChange = {
@@ -156,4 +157,26 @@ await test("no-auto-merge documentation retains the PR, Worktree, and handoffs w
   );
   assert.equal(fixture.publicationState.creations, 1);
   assert.equal(fixture.state.taskCount, 1);
+});
+
+await test("retry first reconciles a Maintenance label that appeared during its Pause", async (t) => {
+  const fixture = await documentationRun(t);
+  let writes = 0;
+  fixture.dependencies.tracker.createLabel = () => {
+    writes++;
+    return Promise.reject(new Error("label creation unavailable"));
+  };
+  fixture.dependencies.operator.pause = (message) => {
+    assert.match(message, /label creation unavailable/);
+    fixture.maintenance.labels.push("doc-maintain");
+    return Promise.resolve("");
+  };
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "succeeded");
+  assert.equal(
+    writes,
+    validConfig.operationRetry + 1,
+    "accepted retry must not replay a now-observed write",
+  );
+  assert.equal(fixture.maintenance.creates, 1);
 });

@@ -114,3 +114,83 @@ for (const kind of ["ci", "conflict"] as const) {
     });
   }
 }
+
+for (const kind of ["ci", "conflict"] as const) {
+  for (const failure of ["worktree", "session"] as const) {
+    await test(`${kind} repair ${failure} Pause identifies the allocated repair without an unrelated native Session`, async (t) => {
+      const fixture = await (kind === "ci" ? ciRepairRun : conflictRepairRun)(
+        t,
+      );
+      let control!: import("../../src/run/confirmations.ts").TerminalConfirmations;
+      Object.assign(fixture.dependencies, {
+        onPauseControl(value: typeof control) {
+          control = value;
+        },
+      });
+      if (failure === "worktree") {
+        const create = fixture.dependencies.gitWorkspace.createWorktree.bind(
+          fixture.dependencies.gitWorkspace,
+        );
+        fixture.dependencies.gitWorkspace.createWorktree = async (input) => {
+          if (input.worktree.includes(`-${kind}-repair-`))
+            throw new Error("repair disk unavailable");
+          return create(input);
+        };
+      } else {
+        const create = fixture.dependencies.terminalPlugin.createTab.bind(
+          fixture.dependencies.terminalPlugin,
+        );
+        fixture.dependencies.terminalPlugin.createTab = async (options) => {
+          if (options.label.endsWith(`${kind} repair`))
+            throw new Error(
+              "repair Session unavailable token=fake-test-credential",
+            );
+          return create(options);
+        };
+      }
+      let pauses = 0;
+      fixture.dependencies.operator.pause = async () => {
+        const [pause] = control.pauses;
+        const saved = await fixture.snapshot();
+        const repair =
+          saved.publication![
+            kind === "ci" ? "ciRepair" : "conflictRepair"
+          ]!.attempts.at(-1)!;
+        assert.ok(saved.roles.implement?.sessionid);
+        assert.deepEqual(pause!.scope, {
+          kind: "issue",
+          issue: {
+            issueNumber: 50,
+            executionId: saved.execution_id,
+            stage: `${kind}_repair`,
+            worktree: repair.worktree,
+          },
+        });
+        assert.equal(pause!.handoffPath, undefined);
+        assert.equal(pause!.pullRequest?.number, 81);
+        assert.equal(
+          pause!.operation,
+          failure === "worktree"
+            ? `create_${kind}_repair_worktree`
+            : "restart_unrecoverable",
+        );
+        assert.match(
+          pause!.reason.message,
+          failure === "worktree"
+            ? /repair disk unavailable/
+            : /repair Session unavailable token=\[redacted\]/,
+        );
+        assert.doesNotMatch(JSON.stringify(pause), /fake-test-credential/u);
+        assert.doesNotMatch(
+          fixture.dependencies.messages.join("\n"),
+          /fake-test-credential/u,
+        );
+        pauses++;
+        return "q";
+      };
+      assert.equal((await fixture.run()).summary.outcome, "cancelled");
+      assert.equal(pauses, 1);
+      assert.equal(fixture.repairs.tasks.length, 0);
+    });
+  }
+}
