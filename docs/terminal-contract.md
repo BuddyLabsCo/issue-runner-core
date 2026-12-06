@@ -169,6 +169,7 @@ export interface PlatformAdapter {
   startSession(options: SessionOptions): Promise<OpenedSession>;
   // Restore the exact conversation; resolve when ready for input.
   resumeSession(options: ResumeSessionOptions): Promise<OpenedSession>;
+  // Core may submit without a prior input_ready event.
   // Resolve on acknowledged submission.
   // Preserve the LF-normalized text supplied by Core.
   sendMessage(handle: SessionHandle, message: AgentMessage): Promise<void>;
@@ -201,13 +202,7 @@ export interface PlatformAdapter {
 
 Adapter manages resources before returning a Session Handle and throws `Error` on failure with any retained resource details. Core records errors and applies recovery policy, pausing on uncertain launch or submission outcomes.
 
-Uncertain `sendMessage` delivery opens a Pause; never automatically resend.
-
-- `continue`: Confirmed delivery; resume observation.
-- `retry`: Confirmed non-delivery; resend with a fresh Message ID.
-- `cancel`: Cancel the Run and retain evidence.
-
-Leave unresolved delivery paused. Recheck Handoff before either action; accept a valid result without resending.
+Do not automatically resend after uncertain message delivery.
 
 ## Optional capabilities
 
@@ -220,10 +215,9 @@ export type AgentEvent =
 ```
 
 - Subscribe before dispatch. Adapter observes the Session throughout the subscription, reconciles interruptions, and pushes current events in order.
-- Adapter suppresses duplicate or stale readiness events and `input_ready` while the Agent awaits external input. Adapter handles intervention through the platform and Supervisor AI.
-- Core ignores stale Session events and readiness without a live Assignment. Only missing-Handoff recovery requires `input_ready`; acceptance and correction do not.
-- Unexpected `session_closed` (even with pending Handoff) or failed subscription setup fails the Issue. Preserve evidence without restarting; let healthy siblings finish and stop subsequent Batches.
-- Without subscription support, keep Handoff observation and correction. Do not poll Agent state.
+- On `input_ready`, Core checks the current Assignment's Handoff and applies its recovery policy.
+- Adapter suppresses duplicate and stale readiness events. Do not emit `input_ready` while the Agent awaits external input, including approvals and answers.
+- Adapter handles Agent requests for intervention through the platform and Supervisor AI. Core continues observing Handoff.
 
 ### Core notifications
 
@@ -280,7 +274,7 @@ export type CoreNotification =
 ```
 
 - Adapter decides when to wake the Supervisor. The Supervisor queries full progress and final results through MCP.
-- Each Pause includes Core-determined `allowedActions` and an explanation of when to choose them. Allow `continue` only when no required result or verification is bypassed.
+- Pause notifications include `allowedActions` and explain when to choose them. For uncertain message delivery, `continue` confirms delivery; `retry` confirms non-delivery.
 - Initiate asynchronous deliveries in emission order. Report delivery failures separately.
 - CLI displays actionable errors, Pause prompts, and control results. Terminal progress and result output are refined in #477.
 
@@ -302,9 +296,6 @@ export type AgentProfiles = {
 ```
 
 ```yaml
-agentRecoveryLimit: 3 # Automatic missing-Handoff prompts per Assignment.
-handoffCorrectionLimit: 3 # Automatic invalid-Handoff corrections per Assignment.
-
 agents:
   implement:
     start: 'codex --model gpt-5.4 -c model_reasoning_effort=high'
@@ -314,7 +305,6 @@ platformAdapter: {} # Adapter-owned settings; opaque to Core.
 ```
 
 - Preserve role selection and the rest of Project configuration.
-- Limits are independent nonnegative integers; zero disables automatic attempts. No recovery delay or backoff. Non-Agent retries remain unchanged.
 - Users specify Provider, model, effort, and launch arguments in commands. Adapter executes the command using its platform format.
 
 ## Core Control API and MCP
@@ -482,7 +472,7 @@ sequenceDiagram
         end
         opt Unexpected Session closure
             Adapter-->>Core: session_closed
-            Core->>Core: Fail Issue and retain recovery evidence
+            Core->>Core: Fail affected Issue
         end
     end
     Note over Core,Adapter: Corrections and recovery use the same Assignment and Session, with fresh message IDs.
@@ -490,14 +480,6 @@ sequenceDiagram
         Core->>Core: Accept Handoff, invalidate Assignment and persist progress
     end
 ```
-
-#### Assignment recovery policy
-
-- Core owns recovery and correction prompts. Recovery retains the Handoff path; correction supersedes it. Recheck Handoff before dispatch; never send both messages for one ended execution.
-- Persist consumed budgets before submission, separately per Assignment (including Probe). Resume and correction do not reset them.
-- Exhaustion opens a Core Pause; recreate it on matching reruns. Only explicit `retry` resets the exhausted budget (one attempt if the limit is zero).
-
-See the [Core-owned recovery decision](https://github.com/BuddyLabsCo/issue-runner-core/issues/475) for detailed behavior and regression requirements.
 
 ### Pause and notification
 
