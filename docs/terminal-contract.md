@@ -211,9 +211,8 @@ export type AgentEvent =
   | { type: "input_ready" }; // Execution ended; Agent can accept another ordinary prompt.
 ```
 
-- Subscribe before dispatch. Adapter observes the Session, reconciles interruptions, deduplicates readiness events, and pushes current events in order.
-- On `input_ready`, Core checks the current Assignment's Handoff and applies its recovery policy.
-- Emit `input_ready` only for ordinary prompt readiness. Route Agent requests for external input through the platform and Supervisor AI. Core continues observing Handoff.
+- Subscribe before dispatch. Observe the Session throughout the subscription, reconcile interruptions, and deliver current, deduplicated events in order.
+- Route Agent requests for external input through the platform and Supervisor AI.
 
 ### Core notifications
 
@@ -270,7 +269,6 @@ export type CoreNotification =
 ```
 
 - Adapter decides when to wake the Supervisor. The Supervisor queries full progress and final results through MCP.
-- For uncertain message delivery, `continue` confirms delivery; `retry` confirms non-delivery.
 - Initiate asynchronous deliveries in emission order. Report delivery failures separately.
 - CLI displays actionable errors, Pause prompts, and control results. Terminal progress and result output are refined in #477.
 
@@ -466,15 +464,13 @@ sequenceDiagram
             Adapter-->>Core: input_ready
             Core->>Core: Check Handoff and evaluate recovery policy
         end
-        opt Unexpected Session closure
+        break Unexpected Session closure
             Adapter-->>Core: session_closed
             Core->>Core: Fail affected Issue
         end
     end
     Note over Core,Adapter: Corrections and recovery use the same Assignment and Session, with fresh message IDs.
-    opt Issue remains live and Handoff passes validation
-        Core->>Core: Accept Handoff, invalidate Assignment and persist progress
-    end
+    Core->>Core: Accept verified Handoff, invalidate Assignment and persist progress
 ```
 
 ### Pause and notification
