@@ -345,7 +345,9 @@ for (const identity of [
       },
     };
     fixture.dependencies.operator.pause = async () => "q";
-    await executeCli(implementationCommand, dependencies);
+    const result = await executeCli(implementationCommand, dependencies);
+    assert.equal(result.summary.outcome, "failed");
+    assert.match(result.summary.failure!, /Invalid native session identity/u);
     assert.equal(fixture.state.taskCount, 0);
     assert.equal((await fixture.snapshot()).roles.implement, undefined);
     assert.equal(fixture.state.closedTabs.length, 0);
