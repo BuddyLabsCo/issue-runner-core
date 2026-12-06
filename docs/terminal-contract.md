@@ -158,7 +158,7 @@ export interface OpenedSession {
 
 export interface AgentMessage {
   messageId: MessageId; // Fresh ID for this submission.
-  assignmentId: AssignmentId; // Current Assignment, including identity Probe.
+  assignmentId: AssignmentId; // Stable across messages for the same Assignment.
   text: string; // Complete prompt, correction, or recovery message.
 }
 ```
@@ -169,7 +169,8 @@ export interface PlatformAdapter {
   startSession(options: SessionOptions): Promise<OpenedSession>;
   // Restore the exact conversation; resolve when ready for input.
   resumeSession(options: ResumeSessionOptions): Promise<OpenedSession>;
-  // Resolve on acknowledged submission.
+  // Accept submissions independently of input_ready.
+  // Resolve on acknowledged submission; throw immediately on uncertain delivery.
   // Preserve the LF-normalized text supplied by Core.
   sendMessage(handle: SessionHandle, message: AgentMessage): Promise<void>;
   // Close the owned representation; an already closed target is a success.
@@ -223,7 +224,7 @@ export interface ErrorDetail {
 }
 
 export type PauseAction =
-  | "continue" // Acknowledge the intervention.
+  | "continue" // Proceed to the next workflow step.
   | "retry" // Repeat an eligible operation.
   | "restart" // Restart the affected workflow explicitly.
   | "skip" // Skip only when Core permits it.
@@ -233,7 +234,7 @@ export interface PauseDetails {
   pauseId: PauseId;
   scope: WorkScope; // Affected Run or Issue.
   state: "active" | "queued"; // CLI confirmation state.
-  message: string; // Human-readable intervention prompt.
+  message: string; // Explains the intervention and when to use each allowed action.
   allowedActions: readonly PauseAction[]; // Actions legal at snapshot time.
   openedAt: string; // ISO 8601 UTC.
   operation: string; // Core operation requiring intervention.
@@ -464,9 +465,9 @@ sequenceDiagram
             Adapter-->>Core: input_ready
             Core->>Core: Check Handoff and evaluate recovery policy
         end
-        opt Unexpected Session closure
+        break Unexpected Session closure
             Adapter-->>Core: session_closed
-            Core->>Core: Evaluate recovery policy
+            Core->>Core: Fail affected Issue
         end
     end
     Note over Core,Adapter: Corrections and recovery use the same Assignment and Session, with fresh message IDs.
