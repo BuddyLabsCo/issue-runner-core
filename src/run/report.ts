@@ -4,6 +4,7 @@ import type { RunSetup, RunSummary } from "./run.ts";
 import type { runStandalone } from "./standalone.ts";
 import {
   OperatorCancelled,
+  sanitizePauseText,
   TicketSkipped,
   supervisedAuditWrite,
 } from "./operations.ts";
@@ -215,7 +216,9 @@ function pullRequestCell(ticket: TicketReport): {
 function table(tickets: TicketReport[]): string[] {
   const rows = tickets.map((ticket) => {
     const pullRequest = pullRequestCell(ticket);
-    const detail = oneLine(ticket.pullRequestTitle ?? ticket.detail);
+    const detail = oneLine(
+      sanitizePauseText(ticket.pullRequestTitle ?? ticket.detail),
+    );
     return {
       cells: [
         String(ticket.ticket),
@@ -309,7 +312,7 @@ export function renderRunReport(summary: RunSummary): string {
     lines.push(
       "",
       "Run failed:",
-      ...(summary.failure ?? "Unknown failure")
+      ...sanitizePauseText(summary.failure ?? "Unknown failure")
         .split("\n")
         .filter((line) => line.trim())
         .map((line) => `- ${line}`),

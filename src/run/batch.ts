@@ -117,6 +117,8 @@ export async function runBatch(
     delivered = selection.batch.filter(
       (_number, index) => results[index]!.outcome === "succeeded",
     );
+    if (resolved && delivered.length)
+      context.batchCompleted?.(delivered, "Batch completed");
     if (resolved && needsDocumentation) {
       const maintenance = await document(
         await selection.scheduleDocumentation(),

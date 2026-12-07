@@ -58,6 +58,10 @@ export interface RunContext {
   manualAdapter: PlatformAdapter;
   signal?: AbortSignal;
   progress?: RunProgress;
+  batchCompleted?: (
+    completedIssues: readonly number[],
+    message: string,
+  ) => void;
   retained?: Map<string, ImplementationProgress | undefined>;
   reports?: TicketReport[];
   viewer?: ViewerLookup;
@@ -329,8 +333,8 @@ async function executeProject(
     options.selector === "issue" &&
     options.issueTicket !== undefined &&
     !trigger
-  )
-    return attemptIssue({
+  ) {
+    const result = await attemptIssue({
       number: options.issueTicket,
       loaded,
       tracker,
@@ -341,6 +345,10 @@ async function executeProject(
       codeHost,
       autoMerge: options.autoMerge,
     });
+    if (result.outcome === "succeeded")
+      context.batchCompleted?.([options.issueTicket], "Batch completed");
+    return result;
+  }
   let maintenancePending = false;
   const document = async (batch?: string, ownershipId = scoped.ownershipId) => {
     base = undefined;

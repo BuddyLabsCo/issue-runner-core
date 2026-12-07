@@ -69,17 +69,20 @@ export class TerminalConfirmations {
   private readonly signal: AbortSignal;
   readonly runId: string;
   private readonly cancelRun: (() => void) | undefined;
+  private readonly onOpened: ((pause: PauseDetails) => void) | undefined;
 
   constructor(
     operator: Pick<OperatorIO, "pause" | "write" | "confirmationStatus">,
     signal: AbortSignal,
     runId: string = randomUUID(),
     cancelRun?: () => void,
+    onOpened?: (pause: PauseDetails) => void,
   ) {
     this.operator = operator;
     this.signal = signal;
     this.runId = runId;
     this.cancelRun = cancelRun;
+    this.onOpened = onOpened;
   }
 
   get exitSignal(): AbortSignal {
@@ -336,6 +339,10 @@ export class TerminalConfirmations {
       this.revision++;
       this.pending.push(entry);
       this.operator.confirmationStatus?.(this.status);
+      this.onOpened?.({
+        ...structuredClone(details),
+        state: this.pending.length === 1 ? "active" : "queued",
+      });
       void this.display();
     });
   }
