@@ -18,6 +18,7 @@ export function startIssue(input: {
   viewer: ViewerLookup;
   restarting: boolean;
   signal?: AbortSignal;
+  onDiscovery?: (children: Pick<Ticket, "number" | "state">[]) => void;
 }): Promise<{
   ticket: Ticket;
   reason?: string;
@@ -87,6 +88,7 @@ export function startIssue(input: {
           scope.children,
           issue.repositoryId,
         );
+        input.onDiscovery?.(scope.children);
         const member = scope.children.find((child) => child.number === number);
         if (!member)
           return {

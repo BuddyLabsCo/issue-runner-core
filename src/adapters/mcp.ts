@@ -4,7 +4,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { listLiveRuns } from "./run-registry.ts";
+import { listLiveRuns, getRunStatus } from "./run-registry.ts";
 
 export async function runMcp(): Promise<void> {
   const server = new Server(
@@ -22,13 +22,41 @@ export async function runMcp(): Promise<void> {
           additionalProperties: false,
         },
       },
+      {
+        name: "getRunStatus",
+        description: "Read one live Run's progress and final result",
+        inputSchema: {
+          type: "object",
+          properties: { runId: { type: "string", minLength: 1 } },
+          required: ["runId"],
+          additionalProperties: false,
+        },
+      },
     ],
   }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+    const args = params.arguments ?? {};
     if (
-      params.name !== "listRuns" ||
-      Object.keys(params.arguments ?? {}).length
+      params.name === "getRunStatus" &&
+      Object.keys(args).length === 1 &&
+      typeof args.runId === "string" &&
+      args.runId.trim()
     ) {
+      const status = await getRunStatus(args.runId);
+      if (status) {
+        return {
+          content: [{ type: "text", text: JSON.stringify(status) }],
+          structuredContent: { ...status },
+        };
+      }
+      const error = { code: "RUN_NOT_FOUND", message: "Unknown or exited Run" };
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(error) }],
+        structuredContent: error,
+      };
+    }
+    if (params.name !== "listRuns" || Object.keys(args).length) {
       return {
         isError: true,
         content: [{ type: "text", text: "Unknown tool or invalid arguments" }],

@@ -20,6 +20,7 @@ interface ParentScope {
   tracker: Tracker;
   read: ReadOperation;
   signal: AbortSignal;
+  onDiscovery?: (tickets: Pick<Ticket, "number" | "state">[]) => void;
 }
 
 function validateParent(parent: Ticket): void {
@@ -71,6 +72,7 @@ async function closeParent(input: ParentScope): Promise<boolean> {
           signal,
         );
         validateScope(repository, scope);
+        input.onDiscovery?.(scope.children);
         return scope;
       },
       { phase },
@@ -151,6 +153,7 @@ function discoverBatch(input: ParentRun) {
     input.viewer.seed(viewer);
     validateScope(repository, { parent, children });
     const tickets = parentBatchTickets(children);
+    input.onDiscovery?.(tickets);
     const eligible =
       parent.state === "open" ? await input.eligibleIssues(tickets) : [];
     return { parent, tickets, eligible, reservation, viewer };

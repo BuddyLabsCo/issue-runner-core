@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { executionCheckpointPath } from "../recovery.ts";
 import type { RunSetup, RunSummary } from "./run.ts";
 import type { runStandalone } from "./standalone.ts";
 import { OperatorCancelled, TicketSkipped } from "./operations.ts";
@@ -47,8 +48,17 @@ export async function reportTicket(
     retainedWorktrees: [],
   };
   input.context.reports?.push(report);
+  const executionFile = executionCheckpointPath(
+    input.loaded.directory,
+    input.context.inputHash,
+    input.number,
+    input.documentation,
+  );
+  input.context.progress?.executionPaths.set(input.number, executionFile);
+  let deferred = false;
   const capture = async (action: () => Promise<RunSummary>) => {
     let result: RunSummary | undefined;
+    deferred = false;
     try {
       result = await action();
       report.status =
@@ -64,11 +74,10 @@ export async function reportTicket(
       report.detail = error instanceof Error ? error.message : String(error);
       throw error;
     } finally {
-      const progress = [...(input.context.retained?.values() ?? [])].find(
-        (saved) =>
-          saved?.ticket === input.number &&
-          (saved.purpose === "documentation") === Boolean(input.documentation),
-      );
+      if (!deferred) input.context.progress?.settled.add(report);
+      if (input.documentation && result?.outcome === "succeeded")
+        input.context.progress?.maintenanceCleanup.add(input.number);
+      const progress = input.context.retained?.get(executionFile);
       const publication = progress?.publication;
       report.pullRequest = publication?.pullRequest?.number ?? null;
       report.pullRequestUrl = publication?.pullRequest?.url ?? null;
@@ -104,8 +113,10 @@ export async function reportTicket(
         ...input,
         ...(input.deferIntegration
           ? {
-              deferIntegration: (pullRequest, complete) =>
-                input.deferIntegration!(pullRequest, () => capture(complete)),
+              deferIntegration: (pullRequest, complete) => {
+                deferred = true;
+                input.deferIntegration!(pullRequest, () => capture(complete));
+              },
             }
           : {}),
       },

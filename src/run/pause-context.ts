@@ -54,7 +54,8 @@ export function issuePauseContext(
   if (stage) {
     issue.stage = stage;
     if (native) issue.nativeSessionReference = native;
-    if (active?.assignmentId) issue.assignmentId = active.assignmentId;
+    const assignmentId = active?.assignmentId ?? active?.probe?.assignmentId;
+    if (assignmentId) issue.assignmentId = assignmentId;
   }
   const pr = progress.publication?.pullRequest;
   const handoffPath = active?.invocation?.path ?? active?.probe?.path;
@@ -123,6 +124,8 @@ export function scopeIssue(
       operator,
       setRepairPauseContext: (value) => {
         repairContext = value;
+        if (value) context.progress?.repairs.set(number, value);
+        else context.progress?.repairs.delete(number);
       },
       advance: (action) =>
         operator.advance ? operator.advance(action) : action(),

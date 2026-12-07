@@ -1,3 +1,13 @@
+/* eslint-disable @typescript-eslint/require-await -- Scripted subprocess dependencies. */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  child,
+  parentDependencies,
+  parentDeliveryDependencies,
+} from "../support/parent-run.ts";
+import { RunFault } from "../../src/run/operations.ts";
 import { runCli } from "../../src/cli-entry.ts";
 import { launchCli } from "../../src/cli.ts";
 import { createCliDependencies } from "../support/cli-dependencies.ts";
@@ -14,6 +24,94 @@ if (args[0] === "mcp") {
       },
     },
   });
+} else if (process.env.RUNNER_STATUS_SCENARIO) {
+  const scenario = process.env.RUNNER_STATUS_SCENARIO;
+  const children =
+    scenario === "success"
+      ? [child(51), child(52, { state: "closed", stateReason: "completed" })]
+      : scenario === "cancelled"
+        ? [child(51), child(52)]
+        : [child(51)];
+  const { dependencies } = parentDeliveryDependencies(
+    parentDependencies(process.cwd(), join(process.cwd(), "demo"), children),
+    children,
+  );
+  const gate = async (name: string) => {
+    while (!existsSync(join(process.cwd(), name))) await delay(20);
+  };
+  const start = dependencies.tracker.readIssueStart.bind(dependencies.tracker);
+  let discovered = false;
+  dependencies.tracker.readIssueStart = async (...args) => {
+    if (scenario === "success" && args[1] === 51 && !discovered) {
+      await gate("release-discovery");
+      discovered = true;
+      children[1]!.state = "open";
+      children[1]!.stateReason = null;
+      children.push(child(53));
+    }
+    if (scenario === "cancelled") {
+      if (args[1] === 51) throw new Error("Issue inspection unavailable");
+      if (args[1] === 52) await gate("release-fetch");
+    }
+    return start(...args);
+  };
+  if (scenario === "failed") {
+    dependencies.gitWorkspace.push = async () => {
+      throw new RunFault("scripted publication failure");
+    };
+  } else if (scenario === "cancelled") {
+    dependencies.gitWorkspace.fetchTargetBranch = async () => {
+      throw new Error("shared branch unavailable");
+    };
+  }
+  const tabs = new Map<object, number>();
+  const create = dependencies.terminalPlugin.createTab.bind(
+    dependencies.terminalPlugin,
+  );
+  dependencies.terminalPlugin.createTab = async (options) => {
+    const tab = await create(options);
+    tabs.set(tab.handle, Number(/ticket-(\d+)$/u.exec(options.cwd)![1]));
+    return tab;
+  };
+  const send = dependencies.terminalPlugin.onInput.bind(
+    dependencies.terminalPlugin,
+  );
+  dependencies.terminalPlugin.onInput = async (tab, message) => {
+    if (message.startsWith("Implementation assignment"))
+      await gate(`release-agent-${tabs.get(tab)}`);
+    await send(tab, message);
+  };
+  const close = dependencies.terminalPlugin.closeTab.bind(
+    dependencies.terminalPlugin,
+  );
+  dependencies.terminalPlugin.closeTab = async (tab) => {
+    const number = tabs.get(tab);
+    if (
+      (scenario === "success" && number === 53) ||
+      (scenario === "failed" && number === 51)
+    ) {
+      console.log("Final Session cleanup started");
+      await gate(`release-close-${number}`);
+    }
+    await close(tab);
+    console.log(`Session cleanup complete ${number}`);
+  };
+  const createAdapter = dependencies.adapter.createPlatformAdapter.bind(
+    dependencies.adapter,
+  );
+  dependencies.adapter.createPlatformAdapter = async (...args) => {
+    const adapter = await createAdapter(...args);
+    return {
+      ...adapter,
+      async dispose() {
+        console.log("Adapter disposal started");
+        if (scenario === "cancelled") await gate("release-disposal");
+        await adapter.dispose();
+        console.log("Adapter disposal complete");
+      },
+    };
+  };
+  await launchCli(dependencies, dependencies);
 } else {
   await launchCli(fixture, {
     clock: fixture.clock,

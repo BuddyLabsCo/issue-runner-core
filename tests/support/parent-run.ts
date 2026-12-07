@@ -45,6 +45,14 @@ export async function parentRun(
     ...config,
     workflow: { review: false, ...config.workflow },
   });
+  return parentDependencies(root, directory, children);
+}
+
+export function parentDependencies(
+  root: string,
+  directory: string,
+  children: Ticket[],
+) {
   const deps = createCliDependencies(root);
   const controller = new AbortController();
   const writes: string[] = [];
@@ -151,7 +159,16 @@ export async function parentDeliveryRun(
   children: Ticket[],
   config: NonNullable<Parameters<typeof parentRun>[2]> = validConfig,
 ) {
-  const fixture = await parentRun(t, children, config);
+  return parentDeliveryDependencies(
+    await parentRun(t, children, config),
+    children,
+  );
+}
+
+export function parentDeliveryDependencies(
+  fixture: ReturnType<typeof parentDependencies>,
+  children: Ticket[],
+) {
   const parent = child(48);
   const closures: number[] = [];
   const merged = new Set<number>();

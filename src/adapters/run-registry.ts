@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { verifyWindowsRegistryPaths } from "./windows-registry-access.ts";
-import type { LiveRun, RunSelection } from "../adapter.ts";
+import type { LiveRun, RunSelection, RunStatus } from "../adapter.ts";
 
 const version = 1;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -74,7 +74,7 @@ async function verifyConnectionPaths(
 }
 
 export async function registerLiveRun(
-  getRun: () => LiveRun,
+  getRun: () => RunStatus,
 ): Promise<() => Promise<void>> {
   const runId = getRun().run.runId;
   if (!uuid.test(runId)) throw new Error("Invalid live Run ID");
@@ -149,7 +149,7 @@ export async function registerLiveRun(
 async function discover(
   root: string,
   runId: string,
-): Promise<LiveRun | undefined> {
+): Promise<RunStatus | undefined> {
   if (!uuid.test(runId)) return;
   try {
     const directory = join(root, runId);
@@ -185,7 +185,8 @@ async function discover(
       response.headers.get("x-runner-version") !== String(version)
     )
       return;
-    const { run, state } = (await response.json()) as LiveRun;
+    const status = (await response.json()) as RunStatus;
+    const { run, state } = status;
     if (
       run.runId !== runId ||
       !["running", "paused", "cancelling", "completed"].includes(state) ||
@@ -217,6 +218,17 @@ async function discover(
       publicSelection = { kind: "document" };
     else return;
     return {
+      issues: status.issues,
+      pauses: status.pauses,
+      ...(status.logPath === undefined ? {} : { logPath: status.logPath }),
+      ...(status.retainedEvidence === undefined
+        ? {}
+        : { retainedEvidence: status.retainedEvidence }),
+      ...(status.outcome === undefined ? {} : { outcome: status.outcome }),
+      ...(status.finishedAt === undefined
+        ? {}
+        : { finishedAt: status.finishedAt }),
+      ...(status.failure === undefined ? {} : { failure: status.failure }),
       state,
       run: {
         runId,
@@ -243,8 +255,24 @@ export async function listLiveRuns(): Promise<LiveRun[]> {
     const runs = await Promise.all(
       entries.map((entry) => discover(root, entry)),
     );
-    return runs.filter((run) => run !== undefined);
+    return runs.flatMap((status) =>
+      status ? [{ run: status.run, state: status.state }] : [],
+    );
   } catch {
     return [];
+  }
+}
+
+export async function getRunStatus(
+  runId: string,
+): Promise<RunStatus | undefined> {
+  const root = registry();
+  try {
+    await verifyRegistry(root, false);
+    const status = await discover(root, runId);
+    if (status && Array.isArray(status.issues) && Array.isArray(status.pauses))
+      return status;
+  } catch {
+    // An exited or unavailable Run has no current snapshot.
   }
 }
