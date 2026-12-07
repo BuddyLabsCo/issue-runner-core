@@ -86,9 +86,12 @@ if (args[0] === "mcp") {
   );
   dependencies.terminalPlugin.closeTab = async (tab) => {
     const number = tabs.get(tab);
-    if (scenario === "success" && number === 53) {
+    if (
+      (scenario === "success" && number === 53) ||
+      (scenario === "failed" && number === 51)
+    ) {
       console.log("Final Session cleanup started");
-      await gate("release-close-53");
+      await gate(`release-close-${number}`);
     }
     await close(tab);
     console.log(`Session cleanup complete ${number}`);

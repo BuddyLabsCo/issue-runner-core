@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createProject, validConfig } from "../support/cli-project.ts";
+import { implementationProgress } from "../support/implementation-run.ts";
 import type { LiveRun, RunStatus } from "../../src/adapter.ts";
 
 const platform = fileURLToPath(
@@ -202,12 +203,16 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
           "completed",
         );
         await release("release-agent-53");
+      }
+      if (scenario === "success" || scenario === "failed") {
         const cleaning = await until(async () =>
           output.includes("Final Session cleanup started") ? read() : undefined,
         );
         assert.notEqual(cleaning.state, "completed");
         assert.doesNotMatch(output, /Press any key to exit/u);
-        await release("release-close-53");
+        await release(
+          scenario === "success" ? "release-close-53" : "release-close-51",
+        );
       }
       const final = await until(async () => {
         const status = await read();
@@ -237,33 +242,34 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
             phase === "complete" && result === final.outcome,
         ),
       );
+      const completedCloses = [
+        ...output.matchAll(/Session cleanup complete (\d+)/gu),
+      ].map((match) => Number(match[1]));
+      assert.deepEqual(
+        completedCloses,
+        scenario === "success" ? [51, 52, 53] : [51],
+      );
+      assert.ok(
+        output.lastIndexOf("Session cleanup complete") <
+          output.indexOf("Press any key to exit"),
+      );
       if (scenario === "failed") {
         assert.match(final.failure!.message, /scripted publication failure/u);
-        assert.equal(
-          final.issues[0]?.issue.executionId,
-          first.issue.executionId,
-        );
-        assert.ok(
-          final.retainedEvidence?.some(
-            ({ issueNumber, executionId, paths, worktrees }) =>
-              issueNumber === 51 &&
-              executionId === first.issue.executionId &&
-              paths.length &&
-              worktrees.length,
-          ),
-        );
+        const failed = final.issues[0]!;
+        assert.equal(failed.phase, "completed");
+        assert.equal(failed.outcome, "failed");
+        assert.equal(failed.issue.executionId, first.issue.executionId);
+        assert.equal(failed.issue.worktree, first.issue.worktree);
+        const checkpoint = await implementationProgress(directory, 51);
         const retained = final.retainedEvidence!.find(
           ({ issueNumber }) => issueNumber === 51,
         )!;
+        assert.equal(retained.executionId, first.issue.executionId);
+        assert.deepEqual(retained.recordedBranches, [checkpoint.branch]);
+        assert.deepEqual(retained.worktrees, [first.issue.worktree]);
+        assert.ok(retained.paths.length);
         for (const path of retained.paths) await readFile(path);
       } else {
-        const completedCloses = [
-          ...output.matchAll(/Session cleanup complete (\d+)/gu),
-        ].map((match) => Number(match[1]));
-        assert.deepEqual(
-          completedCloses,
-          scenario === "success" ? [51, 52, 53] : [51],
-        );
         assert.deepEqual(
           final.issues.map(({ issue }) => issue.issueNumber),
           scenario === "success" ? [51, 52, 53] : [51],

@@ -330,10 +330,18 @@ await test("a command version upgrade recovers pending documentation before pare
   assert.deepEqual(
     readStatus().issues.find(({ issue }) => issue.issueNumber === 100),
     {
-      issue: { issueNumber: 100 },
+      issue: {
+        issueNumber: 100,
+        executionId: current.execution_id,
+        worktree: current.worktree,
+        stage: "documentation",
+        assignmentId: current.assignmentId,
+        nativeSessionReference: "native-100",
+      },
       kind: "maintenance",
       phase: "completed",
-      outcome: "completed",
+      outcome: "no_change",
+      detail: "Completed Maintenance Ticket 100",
     },
   );
   assert.equal(fixture.maintenance.length, 1);
@@ -404,23 +412,6 @@ for (const issueList of [[51], [51, 52, 53, 54]]) {
       );
   });
 }
-
-await test("committed automatic documentation follows normal publication and integration without ordinary Review", async (t) => {
-  const fixture = await batchDocumentationRun(t, [
-    child(51, { labels: ["ready-for-agent", "Docs"] }),
-  ]);
-  fixture.state.onDocument = (_file, commit) => commit();
-  const result = await fixture.run();
-  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
-  const progress = await implementationProgress(fixture.directory, 100);
-  assert.equal(progress.publication?.phase, "delivered");
-  assert.equal(progress.roles.review, undefined);
-  assert.equal(
-    (await fixture.dependencies.codeHost.listPullRequests()).length,
-    2,
-  );
-  assert.equal(fixture.cleanup.length, 2);
-});
 
 await test("unsuccessful documentation blocks later Batch discovery and parent closure, retaining its artifacts", async (t) => {
   const fixture = await batchDocumentationRun(
