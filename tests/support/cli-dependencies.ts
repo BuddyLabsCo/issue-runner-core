@@ -2,7 +2,6 @@ import { adapterModule } from "./scripted-adapter.ts";
 export { adapterModule } from "./scripted-adapter.ts";
 /* eslint-disable @typescript-eslint/require-await -- Scripted external contracts retain asynchronous signatures. */
 import assert from "node:assert/strict";
-import type { CreateTabOptions, TabHandle } from "../../src/terminal.ts";
 import { LocalGitWorkspace } from "../../src/adapters/git-workspace.ts";
 import { OperationStopped } from "../../src/run/operations.ts";
 import { issueIdentity, observeDelivery } from "./delivery-observation.ts";
@@ -457,6 +456,17 @@ export function createCliDependencies(launchDirectory: string) {
     },
   };
   return fixture;
+}
+
+type TabHandle = object;
+
+// Private scripted terminal representation for the Adapter-backed workflow fixtures.
+export interface CreateTabOptions {
+  cwd: string;
+  env: Readonly<Record<string, string>>;
+  label: string;
+  submitKey: string;
+  signal?: AbortSignal;
 }
 
 export function createTestTerminal() {

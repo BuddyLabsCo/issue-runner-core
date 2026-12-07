@@ -32,19 +32,19 @@ tracker:
 codeHost:
   adminMerge: false # Request administrator merge. GitHub still enforces bypass permissions.
 
-platformAdapter: {} # Platform-owned settings; opaque to Core.
+platformAdapter: {} # See your platform package for Adapter settings; opaque to Core.
 
 # Each role runs the configured shell commands; install and authenticate its Agent first.
 agents:
   implement: # Required implementation role.
     # Windows PowerShell: start/resume use $env:CODEBUDDY_IS_SANDBOX="1"; codebuddy ...
-    # Full shell command, sent unchanged; adapt quoting and flags to your shell.
+    # Full shell command, sent unchanged to the Adapter; adapt quoting and flags to your platform.
     start: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --model deepseek-v4.1-flash --effort max --dangerously-skip-permissions'
     # Must contain {sessionref}; Runner replaces it with the saved native reference.
     resume: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --resume "{sessionref}" --dangerously-skip-permissions'
   review: # Required when workflow.review is true.
-    start: 'codex --remote unix:// --model gpt-6.1-sol -c model_reasoning_effort="high" -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox'
-    resume: 'codex resume "{sessionref}" --remote unix:// -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox'
+    start: 'codex --model gpt-6.1-sol -c model_reasoning_effort="high" -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox'
+    resume: 'codex resume "{sessionref}" -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox'
   ciRepair: # Required CI repair role.
     # Windows PowerShell: start/resume use $env:CODEBUDDY_IS_SANDBOX="1"; codebuddy ...
     start: 'CODEBUDDY_IS_SANDBOX=1 codebuddy --port 0 --model deepseek-v4.1-flash --effort max --dangerously-skip-permissions'

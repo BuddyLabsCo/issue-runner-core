@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import type { TestContext } from "node:test";
 import { executeCli } from "../../src/cli.ts";
-import type { CreateTabOptions } from "../../src/terminal.ts";
+import type { CreateTabOptions } from "./cli-dependencies.ts";
 import type {
   CodeHost,
   GitWorkspace,

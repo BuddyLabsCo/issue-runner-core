@@ -65,7 +65,7 @@ export default defineConfig(
                 "!issue-runner-core/**",
               ],
               message:
-                "Keep Agent SDKs and terminal plugins outside business logic.",
+                "Keep Agent SDKs and platform implementations outside business logic.",
             },
           ],
         },
@@ -98,7 +98,7 @@ export default defineConfig(
         {
           selector: "ImportExpression",
           message:
-            "Load plugins in adapters; use static dependencies in business logic.",
+            "Load external implementations in adapters; use static dependencies in business logic.",
         },
         {
           selector: "CallExpression[callee.name='require']",

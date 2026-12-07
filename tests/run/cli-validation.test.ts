@@ -98,10 +98,10 @@ await test("tagged platformAdapter containers fail before external access", asyn
   }
 });
 
-await test("platformAdapter preserves plugin-owned nested values without installation checks", async (t) => {
+await test("platformAdapter preserves Adapter-owned nested values without installation checks", async (t) => {
   const platformAdapter = {
     fake: {
-      enhancement: "not-installed",
+      nativeMode: "custom",
       options: [null, false, 0, "  native  "],
     },
     other: { nested: { enabled: true, entries: [] } },

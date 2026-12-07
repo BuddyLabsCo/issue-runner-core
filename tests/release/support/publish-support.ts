@@ -22,9 +22,13 @@ export const readyPackage = {
         types: "./dist/cli-entry.d.ts",
         default: "./dist/cli-entry.js",
       },
-      "./terminal": {
-        types: "./dist/terminal.d.ts",
-        default: "./dist/terminal.js",
+      "./adapter": {
+        types: "./dist/adapter.d.ts",
+        default: "./dist/adapter.js",
+      },
+      "./mcp": {
+        types: "./dist/adapters/mcp.d.ts",
+        default: "./dist/adapters/mcp.js",
       },
     },
     files: [
@@ -41,9 +45,11 @@ export const readyPackage = {
   files: {
     "dist/cli-entry.js": "export async function runCli() {}\n",
     "dist/cli-entry.d.ts": "export declare function runCli(): Promise<void>;\n",
-    "dist/terminal.js":
-      "export const terminalContractVersion = 2; export const enhancementContractVersion = 3;\n",
-    "dist/terminal.d.ts": "export declare const terminalContractVersion = 2;\n",
+    "dist/adapter.js": "export const adapterContractVersion = 1;\n",
+    "dist/adapter.d.ts": "export declare const adapterContractVersion = 1;\n",
+    "dist/adapters/mcp.js": "export async function runMcp() {}\n",
+    "dist/adapters/mcp.d.ts":
+      "export declare function runMcp(): Promise<void>;\n",
     // The package check inspects supplied bytes; external services remain substitutes.
     "scripts/release-accept.mjs": [
       'import assert from "node:assert/strict";',
@@ -59,9 +65,10 @@ export const readyPackage = {
       '  const cli = await import(pathToFileURL(join(directory, "package/dist/cli-entry.js")));',
       '  assert.equal(typeof cli.runCli, "function");',
       '  assert.equal(process.listenerCount("SIGINT"), before);',
-      '  const terminal = await import(pathToFileURL(join(directory, "package/dist/terminal.js")));',
-      "  assert.equal(terminal.terminalContractVersion, 2);",
-      "  assert.equal(terminal.enhancementContractVersion, 3);",
+      '  const adapter = await import(pathToFileURL(join(directory, "package/dist/adapter.js")));',
+      "  assert.equal(adapter.adapterContractVersion, 1);",
+      '  const mcp = await import(pathToFileURL(join(directory, "package/dist/adapters/mcp.js")));',
+      '  assert.equal(typeof mcp.runMcp, "function");',
       "} finally { rmSync(directory, { recursive: true, force: true }); }",
       "",
     ].join("\n"),

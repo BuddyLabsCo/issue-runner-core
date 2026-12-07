@@ -2,7 +2,7 @@
 import { promptAssignment } from "./prompt-assignment.ts";
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
-import type { CreateTabOptions } from "../../src/terminal.ts";
+import type { CreateTabOptions } from "./cli-dependencies.ts";
 import type { CodeHost, GitWorkspace } from "../../src/run/contracts.ts";
 import { implementationProgress, publish } from "./implementation-run.ts";
 import { findings, fixCommit, passed } from "./review-run.ts";

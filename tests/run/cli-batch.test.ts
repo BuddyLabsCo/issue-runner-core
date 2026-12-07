@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { CreateTabOptions } from "../../src/terminal.ts";
+import type { CreateTabOptions } from "../support/cli-dependencies.ts";
 import { validConfig } from "../support/cli-project.ts";
 import {
   committed,

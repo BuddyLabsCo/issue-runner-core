@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { testTerminalCommand } from "./package/terminal-plugin.mjs";
+import { testPlatformCommand } from "./package/platform-command.mjs";
 import { inspectPackageArtifact } from "../scripts/release/package-artifact.ts";
 import {
   lockfileVersions,
@@ -96,8 +96,8 @@ await test("built artifacts work in isolated consumer and npm global installatio
     "dist/cli-entry.d.ts",
     "dist/adapter.js",
     "dist/adapter.d.ts",
-    "dist/terminal.js",
-    "dist/terminal.d.ts",
+    "dist/adapters/mcp.js",
+    "dist/adapters/mcp.d.ts",
     "dist/prompts/implement.js",
     "dist/prompts/documentation.js",
     "dist/prompts/review.js",
@@ -113,6 +113,8 @@ await test("built artifacts work in isolated consumer and npm global installatio
     "prompts/implement.md",
     "prompts/review.md",
     "prompts/review-fix.md",
+    "prompts/no-change-review.md",
+    "prompts/no-change-fix.md",
     "prompts/documentation.md",
     "prompts/ci-repair.md",
     "prompts/conflict-repair.md",
@@ -124,6 +126,18 @@ await test("built artifacts work in isolated consumer and npm global installatio
     "prompts/handoff-correction.md",
   ])
     assert.ok(statSync(join(installed, file)).isFile(), file);
+  for (const retired of [
+    "terminal",
+    "config-terminal",
+    "adapters/terminal-plugin",
+    "adapters/enhancement-discovery",
+  ]) {
+    for (const extension of [".js", ".d.ts"])
+      assert.ok(
+        !candidate.files.includes("dist/" + retired + extension),
+        retired,
+      );
+  }
   assert.ok(!readdirSync(installed).includes("tests"));
   assert.ok(!readdirSync(installed).includes("src"));
   assert.ok(
@@ -143,7 +157,6 @@ await test("built artifacts work in isolated consumer and npm global installatio
   );
   assert.deepEqual(Object.keys(manifest.exports), [
     "./adapter",
-    "./terminal",
     "./cli",
     "./mcp",
   ]);
@@ -164,12 +177,9 @@ await test("built artifacts work in isolated consumer and npm global installatio
       "--input-type=module",
       "--eval",
       `import assert from "node:assert/strict";
-       const contract = await import("issue-runner-core/terminal");
-       assert.deepEqual(Object.keys(contract), ["enhancementContractVersion", "terminalContractVersion"]);
-       assert.equal(contract.terminalContractVersion, 2);
-       assert.equal(contract.enhancementContractVersion, 3);
-       await assert.rejects(import("issue-runner-core/terminal/testing"),
-         { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+       for (const entry of ["", "/terminal", "/terminal/testing", "/cli/testing", "/adapter/testing", "/mcp/testing"]) {
+         await assert.rejects(import("issue-runner-core" + entry), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+       }
        const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
        const cli = await import("issue-runner-core/cli");
        const mcp = await import("issue-runner-core/mcp");
@@ -177,12 +187,11 @@ await test("built artifacts work in isolated consumer and npm global installatio
        assert.deepEqual(Object.keys(cli), ["runCli"]);
        assert.deepEqual([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")], before);
        assert.equal(process.exitCode, undefined);
-       await assert.rejects(import("issue-runner-core/cli/testing"), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
-       console.log("terminal contract v2");`,
+       console.log("platform contract v1");`,
     ],
     { cwd: consumer, encoding: "utf8", timeout: 30_000 },
   );
-  assert.equal(output.trim(), "terminal contract v2");
+  assert.equal(output.trim(), "platform contract v1");
 
   await t.test(
     "installed Adapter v1 consumer supports all capability combinations",
@@ -236,7 +245,7 @@ await test("built artifacts work in isolated consumer and npm global installatio
     },
   );
 
-  await testTerminalCommand(t, {
+  await testPlatformCommand(t, {
     consumer,
     artifact,
     npm,

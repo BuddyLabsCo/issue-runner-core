@@ -38,7 +38,7 @@ Creates <launch directory>/<project-key>/config.yaml and:
   prompts/documentation.md
 
 Project keys name one child using letters, digits, dot, underscore, or hyphen.
-Existing destinations are refused. No credentials or plugin are needed.
+Existing destinations are refused. No credentials or initialized Run Adapter are needed.
 Replace repository, checkout, targetBranch, and every
 Agent start/resume command. Edit the three repository-specific prompts.
 Configure the Git identity and access plus gh authentication as a normal user for Runner and Agents.
