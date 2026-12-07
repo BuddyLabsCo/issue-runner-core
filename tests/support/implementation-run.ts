@@ -69,6 +69,8 @@ export async function implementationRun(
   config: typeof validConfig & {
     workflow?: { review?: boolean; maxReviewRounds?: number };
     platformAdapter?: Record<string, unknown>;
+    agentRecoveryLimit?: number;
+    handoffCorrectionLimit?: number;
   } = validConfig,
 ) {
   const { root, directory } = await createProject(t, {

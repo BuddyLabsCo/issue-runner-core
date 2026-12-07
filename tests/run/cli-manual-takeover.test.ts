@@ -203,74 +203,105 @@ for (const scenario of [
   });
 }
 
-await test("cancelled publication can finish an asynchronous manual Probe in its independent Session", async (t) => {
-  const fixture = await publicationRun(t);
-  const handle = {};
-  const manual = {};
-  const reference = "verified-native";
-  let probePath: string | undefined;
-  let manualSignal: AbortSignal | undefined;
-  let polls = 0;
-  let manualClosed = 0;
-  fixture.publicationState.onPush = async () => fixture.controller.abort();
-  fixture.dependencies.clock.sleep = async (
-    ms: number,
-    signal?: AbortSignal,
-  ) => {
-    assert.equal(ms, 250);
-    assert.equal(signal, manualSignal);
-    assert.equal(signal?.aborted, false);
-    assert.ok(fixture.controller.signal.aborted);
-    assert.ok(probePath);
-    polls++;
-    await publish(probePath, { sessionid: reference });
-  };
-  const result = await executeCli(implementationCommand, {
-    ...fixture.dependencies,
-    adapter: {
-      contractVersion: 1,
-      async createPlatformAdapter() {
-        return {
-          async startSession() {
-            return { handle, nativeSessionReference: reference };
+for (const missing of [false, true]) {
+  await test(
+    `cancelled publication ${missing ? "bounds an acknowledged manual Probe with missing evidence" : "can finish an asynchronous manual Probe in its independent Session"}`,
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await publicationRun(t);
+      const handle = {};
+      const manual = {};
+      const reference = "verified-native";
+      let probePath: string | undefined;
+      let manualSignal: AbortSignal | undefined;
+      let polls = 0;
+      let manualClosed = 0;
+      const waiting = deferred<void>();
+      const release = deferred<void>();
+      if (missing) t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.after(() => release.resolve());
+      fixture.dependencies.operator.pause = async (message) =>
+        assert.fail(message);
+      fixture.publicationState.onPush = async () => fixture.controller.abort();
+      fixture.dependencies.clock.sleep = async (
+        ms: number,
+        signal?: AbortSignal,
+      ) => {
+        assert.equal(ms, 250);
+        assert.equal(signal, manualSignal);
+        assert.equal(signal?.aborted, false);
+        assert.ok(fixture.controller.signal.aborted);
+        assert.ok(probePath);
+        polls++;
+        if (missing) {
+          waiting.resolve();
+          await release.promise;
+        } else await publish(probePath, { sessionid: reference });
+      };
+      const running = executeCli(implementationCommand, {
+        ...fixture.dependencies,
+        adapter: {
+          contractVersion: 1,
+          async createPlatformAdapter() {
+            return {
+              async startSession() {
+                return { handle, nativeSessionReference: reference };
+              },
+              async resumeSession(options) {
+                manualSignal = options.signal;
+                return { handle: manual };
+              },
+              async sendMessage(target, message) {
+                if (target === handle) {
+                  fixture.state.evidence.commits = committed().commits;
+                  await publish(
+                    (await fixture.snapshot()).invocation!.path,
+                    committed(),
+                  );
+                } else {
+                  assert.equal(target, manual);
+                  assert.match(message.text, /^Session Probe/);
+                  probePath = String(promptAssignment(message.text).path);
+                }
+              },
+              async closeSession(target) {
+                if (target === manual) manualClosed++;
+                else assert.equal(target, handle);
+              },
+              async dispose() {
+                /* No Run-level resources. */
+              },
+            };
           },
-          async resumeSession(options) {
-            manualSignal = options.signal;
-            return { handle: manual };
-          },
-          async sendMessage(target, message) {
-            if (target === handle) {
-              fixture.state.evidence.commits = committed().commits;
-              await publish(
-                (await fixture.snapshot()).invocation!.path,
-                committed(),
-              );
-            } else {
-              assert.equal(target, manual);
-              assert.match(message.text, /^Session Probe/);
-              probePath = String(promptAssignment(message.text).path);
-            }
-          },
-          async closeSession(target) {
-            if (target === manual) manualClosed++;
-            else assert.equal(target, handle);
-          },
-          async dispose() {
-            /* No Run-level resources. */
-          },
-        };
-      },
+        },
+      });
+      if (missing) {
+        await waiting.promise;
+        t.mock.timers.tick(60_000);
+      }
+      const result = await running;
+      release.resolve();
+      assert.equal(result.summary.outcome, "cancelled");
+      assert.equal(polls, 1);
+      assert.equal(manualClosed, missing ? 1 : 0);
+      assert.equal(manualSignal?.aborted, missing);
+      const saved = await fixture.snapshot();
+      assert.equal(saved.roles.implement!.sessionid, reference);
+      assert.deepEqual(saved.result, committed());
+      if (missing) {
+        assert.equal(saved.manualProbe!.path, probePath);
+        assert.equal(saved.manualProbe!.uncertainSubmission, undefined);
+        await access(saved.worktree);
+      } else assert.equal(saved.manualProbe, undefined);
+      assert.match(
+        await readFile(result.logPath!, "utf8"),
+        missing
+          ? /"phase":"manual_takeover".*"result":"failed".*timed out/
+          : /"phase":"manual_takeover".*"result":"succeeded"/,
+      );
     },
-  });
-  assert.equal(result.summary.outcome, "cancelled");
-  assert.equal(polls, 1);
-  assert.equal(manualClosed, 0);
-  assert.equal(manualSignal?.aborted, false);
-  assert.match(
-    await readFile(result.logPath!, "utf8"),
-    /"phase":"manual_takeover".*"result":"succeeded"/,
   );
-});
+}
 
 await test("manual takeover retains an owned Session when subscription transfer is late", async (t) => {
   const fixture = await implementationRun(t);

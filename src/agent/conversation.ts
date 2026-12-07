@@ -131,6 +131,7 @@ export class NativeConversation {
   private observation?: Promise<Awaited<ReturnType<typeof readHandoff>>>;
   private recheckPending = false;
   private foregroundReadWaiting = false;
+  private ready = false;
   private readiness = new AbortController();
   private unsubscribe?: () => Promise<void>;
 
@@ -194,6 +195,7 @@ export class NativeConversation {
                   new Error("Agent Session unexpectedly closed"),
                 );
               else if (event.type === "input_ready" && this.activeHandoff) {
+                this.ready = true;
                 // Read independently of the submission acknowledgement.
                 if (this.observation || this.foregroundReadWaiting)
                   this.recheckPending = true;
@@ -220,10 +222,13 @@ export class NativeConversation {
   async waitForHandoffPoll(clock: Clock) {
     this.check();
     if (!this.adapter.subscribeSessionEvents) {
-      await clock.sleep(250, this.signal);
-      this.check();
+      await cancellableOperation(
+        () => clock.sleep(250, this.signal),
+        this.signal,
+      );
       return;
     }
+    if (this.ready) return;
     const readiness = this.readiness;
     try {
       const signal = AbortSignal.any([this.signal, readiness.signal]);
@@ -290,58 +295,92 @@ export class NativeConversation {
   }
 
   submit(
-    message: AssignmentSubmission & { messageId: string },
+    message:
+      | (AssignmentSubmission & { messageId: string })
+      | (() => Promise<AssignmentSubmission & { messageId: string }>),
     shouldSend?: () => Promise<boolean>,
-  ): Promise<void> {
+    shouldDeliver?: () => Promise<boolean>,
+  ): Promise<boolean> {
     let expired = false;
     let acknowledged = false;
+    let startDelivery!: () => void;
+    const deliveryStarted = new Promise<void>((resolve) => {
+      startDelivery = resolve;
+    });
     const advance = <T>(action: () => Promise<T>) =>
       this.operator?.advance
         ? this.operator.advance(action, undefined, this.signal)
         : action();
-    const next = this.queue.then(async () => {
+    const admitted = async (
+      guard: (() => Promise<boolean>) | undefined,
+      action: () => Promise<boolean>,
+    ): Promise<boolean> => {
       for (;;) {
         const revision = await advance(async () => {
           this.check();
           if (expired) return undefined;
           const revision = this.operator?.admissionRevision?.() ?? 0;
-          if (shouldSend && !(await shouldSend())) return undefined;
+          if (guard && !(await guard())) return undefined;
           return revision;
         });
-        if (revision === undefined) return;
+        if (revision === undefined) return false;
         const sent = await advance(async () => {
           this.check();
-          if (expired) return true;
-          if (
-            shouldSend &&
-            revision !== (this.operator?.admissionRevision?.() ?? 0)
-          )
-            return false;
-          this.activeHandoff = message.handoffPath;
+          if (expired) return false;
+          if (guard && revision !== (this.operator?.admissionRevision?.() ?? 0))
+            return undefined;
+          return action();
+        });
+        if (sent !== undefined) return sent;
+      }
+    };
+    const next = this.queue.then(() =>
+      admitted(shouldSend, async () => {
+        const prepared =
+          typeof message === "function" ? await message() : message;
+        const deliver = async () => {
+          this.check();
+          if (expired) return false;
+          this.activeHandoff = prepared.handoffPath;
+          this.ready = false;
           this.recheckPending = false;
           this.readiness = new AbortController();
+          startDelivery();
           await this.adapter.sendMessage(this.opened!.handle, {
-            messageId: message.messageId,
-            assignmentId: message.assignmentId,
-            text: message.text,
+            messageId: prepared.messageId,
+            assignmentId: prepared.assignmentId,
+            text: prepared.text,
           });
           acknowledged = true;
           return true;
-        });
-        if (sent) return;
-      }
-    });
-    this.queue = next.catch(() => undefined);
-    return boundedOperation(
-      () => next,
-      "Agent message delivery is uncertain",
-      this.signal,
-    ).catch(async (error: unknown) => {
+        };
+        // Persistence can block admission or allow new evidence on a recovery path.
+        return typeof message === "function"
+          ? admitted(shouldDeliver, deliver)
+          : deliver();
+      }),
+    );
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    const bound = () =>
+      boundedOperation(
+        () => next,
+        "Agent message delivery is uncertain",
+        this.signal,
+      );
+    // Deferred intent waits for admission and persistence without an I/O deadline.
+    const outcome =
+      typeof message === "function"
+        ? Promise.race([next, deliveryStarted.then(bound)])
+        : bound();
+    return outcome.catch(async (error: unknown) => {
       expired = true;
       // An acknowledgement already settling in this turn is evidence, even on cancellation.
       if (this.signal.aborted) {
         await setImmediate();
-        if (acknowledged) return;
+        if (acknowledged) return true;
       }
       throw error;
     });
@@ -351,7 +390,14 @@ export class NativeConversation {
     this.signal.throwIfAborted();
   }
 
+  takeReadiness() {
+    const ready = this.ready;
+    this.ready = false;
+    return ready;
+  }
+
   settleAssignment() {
+    this.ready = false;
     delete this.activeHandoff;
     this.recheckPending = false;
     this.readiness = new AbortController();

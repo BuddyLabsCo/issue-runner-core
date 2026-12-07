@@ -39,6 +39,8 @@ export interface ProjectConfig {
     requiredChecksMinutes: number;
     mergeQueueMinutes: number;
   };
+  agentRecoveryLimit: number;
+  handoffCorrectionLimit: number;
   operationRetry: number;
   operationRetryDelay: number[];
   maintenanceTicket: { title: string; body: string; label: string };
@@ -243,6 +245,16 @@ function parseConfig(
         "timeouts.mergeQueueMinutes",
       ),
     },
+    agentRecoveryLimit: nonNegativeInteger(
+      input.agentRecoveryLimit === undefined ? 3 : input.agentRecoveryLimit,
+      "agentRecoveryLimit",
+    ),
+    handoffCorrectionLimit: nonNegativeInteger(
+      input.handoffCorrectionLimit === undefined
+        ? 3
+        : input.handoffCorrectionLimit,
+      "handoffCorrectionLimit",
+    ),
     ...retryPolicy,
     maintenanceTicket: {
       title: documentationRequired
