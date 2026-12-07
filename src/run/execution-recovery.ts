@@ -1,3 +1,7 @@
+import {
+  validateAssignmentBudget,
+  validSubmission,
+} from "../agent/submission.ts";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { copyFile } from "node:fs/promises";
@@ -306,6 +310,7 @@ export async function restoreExecution(input: {
             "launchPending",
             "assignmentId",
             "uncertainSubmission",
+            "budget",
             "manualProbe",
             "resume",
             "result",
@@ -428,16 +433,6 @@ function applyCurrentTimeouts(
   }
 }
 
-function validSubmission(pending: unknown, id: unknown, file: unknown) {
-  if (pending === undefined) return true;
-  const saved = object(pending);
-  return (
-    saved.assignmentId === id &&
-    saved.handoffPath === file &&
-    [id, file, saved.messageId, saved.text, saved.error].every(nonempty)
-  );
-}
-
 function validateRetryProgress(progress: ImplementationProgress): void {
   try {
     const stages = [
@@ -451,8 +446,11 @@ function validateRetryProgress(progress: ImplementationProgress): void {
       ...(progress.publication?.ciRepair?.attempts ?? []),
       ...(progress.publication?.conflictRepair?.attempts ?? []),
     ];
+    validateAssignmentBudget(progress.manualProbe);
     // Ignore obsolete Agent policy without discarding unrelated saved progress.
     for (const stage of stages) {
+      validateAssignmentBudget(stage);
+      validateAssignmentBudget(stage.probe);
       if (stage.assignmentId !== undefined && !nonempty(stage.assignmentId))
         throw new Error(
           "unable to recover: invalid persisted Assignment identity",

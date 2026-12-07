@@ -22,7 +22,11 @@ await test("Probe output contains only discovered identity", async (t) => {
     await readFile(saved.probe!.path, "utf8"),
   ) as Record<string, unknown>;
   assert.deepEqual(Object.keys(result).sort(), ["sessionid"]);
-  assert.deepEqual(Object.keys(saved.probe!), ["path", "assignmentId"]);
+  assert.deepEqual(Object.keys(saved.probe!), [
+    "path",
+    "assignmentId",
+    "completed",
+  ]);
   assert.ok(saved.probe!.assignmentId);
 });
 
@@ -53,6 +57,13 @@ await test("invalid Probes receive immediate feedback beyond the Operator retry 
     operationRetryDelay: [300],
   });
   const assignments: Record<string, unknown>[] = [];
+  let pauses = 0;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /correction budget exhausted/u);
+    assert.equal(assignments.length, 4);
+    pauses++;
+    return "";
+  };
   fixture.state.onProbe = async (assignment) => {
     assert.equal(fixture.state.taskCount, 0);
     assignments.push(assignment);
@@ -69,6 +80,7 @@ await test("invalid Probes receive immediate feedback beyond the Operator retry 
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
   assert.equal(fixture.state.probeCount, 5);
+  assert.equal(pauses, 1);
   assert.equal(fixture.state.taskCount, 1);
   assert.deepEqual(
     fixture.state.sleeps.filter((ms) => ms !== 30_000 && ms !== 10_000),

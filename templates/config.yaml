@@ -13,6 +13,8 @@ issueLabel: ready-for-agent # Eligibility label; empty/omitted disables filterin
 maxBatchSize: 2 # Maximum Issues selected and run concurrently per Batch; positive integer.
 targetBranch: main # PR target; omit to use the repository's default branch.
 
+agentRecoveryLimit: 3 # Additional Agent recovery attempts per Assignment; zero disables automatic recovery.
+handoffCorrectionLimit: 3 # Additional invalid Handoff corrections per Assignment.
 operationRetry: 4 # Additional non-Agent operation attempts; nonnegative integer.
 operationRetryDelay: [10, 20, 40, 80] # Retry delays in seconds; last value repeats.
 

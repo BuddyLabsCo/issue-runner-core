@@ -73,11 +73,21 @@ export interface UncertainSubmission extends AssignmentSubmission {
   error: string;
 }
 
+export type FollowupKind = "recovery" | "correction";
+
+export interface AssignmentBudget {
+  recovery: number;
+  correction: number;
+  exhausted?: FollowupKind;
+}
+
 export interface SubmissionProgress {
+  budget?: AssignmentBudget;
   uncertainSubmission?: UncertainSubmission;
 }
 
 export interface ProbeProgress extends SubmissionProgress {
+  completed?: boolean;
   path: string;
   assignmentId?: string;
 }

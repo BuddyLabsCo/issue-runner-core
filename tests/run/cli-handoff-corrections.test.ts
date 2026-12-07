@@ -114,9 +114,16 @@ await test("execution findings receive a specific correction in the original con
   );
 });
 
-await test("each invalid publication receives immediate feedback at a fresh path without exhaustion", async (t) => {
+await test("new invalid publications receive immediate feedback, pausing at the correction limit", async (t) => {
   const legacy = { agentRetry: 0, agentRetryDelay: [300, 300] };
   const fixture = await implementationRun(t, { ...validConfig, ...legacy });
+  let pauses = 0;
+  fixture.dependencies.operator.pause = (message) => {
+    assert.match(message, /correction budget exhausted/u);
+    assert.equal(paths.length, 4);
+    pauses++;
+    return Promise.resolve("");
+  };
   const paths: string[] = [];
   const invocations: string[] = [];
   fixture.state.onTask = async (file) => {
@@ -149,6 +156,7 @@ await test("each invalid publication receives immediate feedback at a fresh path
   const saved = await fixture.snapshot();
   assert.equal(saved.phase, "implementation_completed");
   assert.equal(paths.length, 6);
+  assert.equal(pauses, 1);
   assert.equal(new Set(paths).size, 6);
   assert.equal(new Set(invocations).size, 6);
   assert.equal(fixture.state.submissions.length, 8);

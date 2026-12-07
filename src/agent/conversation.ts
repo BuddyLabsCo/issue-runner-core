@@ -131,6 +131,7 @@ export class NativeConversation {
   private observation?: Promise<Awaited<ReturnType<typeof readHandoff>>>;
   private recheckPending = false;
   private foregroundReadWaiting = false;
+  private ready = false;
   private readiness = new AbortController();
   private unsubscribe?: () => Promise<void>;
 
@@ -194,6 +195,7 @@ export class NativeConversation {
                   new Error("Agent Session unexpectedly closed"),
                 );
               else if (event.type === "input_ready" && this.activeHandoff) {
+                this.ready = true;
                 // Read independently of the submission acknowledgement.
                 if (this.observation || this.foregroundReadWaiting)
                   this.recheckPending = true;
@@ -224,6 +226,7 @@ export class NativeConversation {
       this.check();
       return;
     }
+    if (this.ready) return;
     const readiness = this.readiness;
     try {
       const signal = AbortSignal.any([this.signal, readiness.signal]);
@@ -292,7 +295,7 @@ export class NativeConversation {
   submit(
     message: AssignmentSubmission & { messageId: string },
     shouldSend?: () => Promise<boolean>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let expired = false;
     let acknowledged = false;
     const advance = <T>(action: () => Promise<T>) =>
@@ -308,7 +311,7 @@ export class NativeConversation {
           if (shouldSend && !(await shouldSend())) return undefined;
           return revision;
         });
-        if (revision === undefined) return;
+        if (revision === undefined) return false;
         const sent = await advance(async () => {
           this.check();
           if (expired) return true;
@@ -318,6 +321,7 @@ export class NativeConversation {
           )
             return false;
           this.activeHandoff = message.handoffPath;
+          this.ready = false;
           this.recheckPending = false;
           this.readiness = new AbortController();
           await this.adapter.sendMessage(this.opened!.handle, {
@@ -328,10 +332,13 @@ export class NativeConversation {
           acknowledged = true;
           return true;
         });
-        if (sent) return;
+        if (sent) return acknowledged;
       }
     });
-    this.queue = next.catch(() => undefined);
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return boundedOperation(
       () => next,
       "Agent message delivery is uncertain",
@@ -341,7 +348,7 @@ export class NativeConversation {
       // An acknowledgement already settling in this turn is evidence, even on cancellation.
       if (this.signal.aborted) {
         await setImmediate();
-        if (acknowledged) return;
+        if (acknowledged) return true;
       }
       throw error;
     });
@@ -351,7 +358,14 @@ export class NativeConversation {
     this.signal.throwIfAborted();
   }
 
+  takeReadiness() {
+    const ready = this.ready;
+    this.ready = false;
+    return ready;
+  }
+
   settleAssignment() {
+    this.ready = false;
     delete this.activeHandoff;
     this.recheckPending = false;
     this.readiness = new AbortController();

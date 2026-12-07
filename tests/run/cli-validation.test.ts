@@ -158,6 +158,10 @@ await test("invalid configuration fails before any external reads or delivery re
       ],
     ),
     [{ operationRetry: -1 }, /operationRetry/],
+    [{ agentRecoveryLimit: -1 }, /agentRecoveryLimit/],
+    [{ agentRecoveryLimit: null }, /agentRecoveryLimit/],
+    [{ handoffCorrectionLimit: 1.5 }, /handoffCorrectionLimit/],
+    [{ handoffCorrectionLimit: "3" }, /handoffCorrectionLimit/],
     [{ operationRetryDelay: [] }, /operationRetryDelay/],
     [{ workflow: { review: "false" } }, /workflow.review/],
     [{ workflow: { maxReviewRounds: 0 } }, /maxReviewRounds/],
@@ -430,6 +434,9 @@ await test("Agent retry settings are optional and legacy values are ignored", as
   const config = validConfig;
   for (const legacy of [{}, { agentRetry: 0.5, agentRetryDelay: [0] }]) {
     const { root } = await createProject(t, { ...config, ...legacy });
+    const loaded = await loadProject(root, "demo");
+    assert.equal(loaded.config.agentRecoveryLimit, 3);
+    assert.equal(loaded.config.handoffCorrectionLimit, 3);
     const result = await executeCli(run, createCliDependencies(root));
     assert.equal(result.summary.outcome, "no_work", JSON.stringify(result));
   }

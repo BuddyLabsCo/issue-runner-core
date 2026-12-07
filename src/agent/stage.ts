@@ -14,7 +14,9 @@ import type { PlatformAdapter, Stage, WorkScope } from "../adapter.ts";
 import { NativeConversation } from "./conversation.ts";
 import {
   assignmentSubmission,
-  validateAssignmentHandoff,
+  authorizeFollowup,
+  requiredFollowup,
+  observeAssignment,
 } from "./submission.ts";
 import { readHandoff } from "./handoff.ts";
 import { probeReference, probeSession } from "./probe.ts";
@@ -30,6 +32,7 @@ import { renderPrompt } from "../prompts/load.ts";
 import {
   handoffCorrectionInstructions,
   resumeInstructions,
+  recoveryInstructions,
 } from "../prompts/session.ts";
 
 export interface IssueStageContext {
@@ -147,6 +150,14 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
   try {
     let opened = false;
     let expected = sessionid();
+    const restoredProbe =
+      stage.probe &&
+      (stage.probe.uncertainSubmission ||
+        stage.probe.budget?.exhausted ||
+        (expected !== undefined && stage.probe.completed === false))
+        ? stage.probe
+        : undefined;
+
     const validateIdentity = (ref: unknown) =>
       input.read(
         "verify_native_identity",
@@ -222,7 +233,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         ...(sessionid() ? { nativeSessionReference: sessionid()! } : {}),
       },
     });
-    const runProbe = async () => {
+    const runProbe = async (restored?: typeof stage.probe) => {
       const ref = await probeSession({
         conversation,
         persist,
@@ -230,14 +241,15 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         scope: submissionScope,
         submit,
         issue: progress.ticket,
-        ...(stage.probe?.uncertainSubmission ? { restored: stage.probe } : {}),
+        ...(restored ? { restored } : {}),
+        limits: loaded.config,
         validateIdentity,
         prepareRetry: async () => {
           if (!opened && expected === undefined) return false;
           await openSession();
           return true;
         },
-        next: async (id) => {
+        next: async (id, previous) => {
           if (!opened) {
             if (!expected)
               throw new Error(
@@ -247,16 +259,18 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
           }
           if (stage.probe) stage.superseded.push(stage.probe.path);
           stage.probe = {
+            ...previous,
             path: assignment(`${purpose}-probe`),
             assignmentId: id,
+            completed: false,
           };
-          await persist();
           return stage.probe;
         },
         waitForHandoffPoll: () => conversation.waitForHandoffPoll(clock),
         rejected: (path, reason) =>
           operator.write(`Invalid Probe: ${reason}; rejected handoff=${path}`),
       });
+      stage.probe!.completed = true;
       saveIdentity(ref);
       identityVerified = opened;
       expected = sessionid();
@@ -268,7 +282,19 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       if (primaryExecution && !stage.invocation) progress.phase = "probing";
       await runProbe();
     };
-    if (stage.probe?.uncertainSubmission) await runProbe();
+    if (restoredProbe) {
+      if (
+        !isCurrentProbePath(
+          restoredProbe.path,
+          loaded.directory,
+          progress.ticket,
+          purpose,
+          stage.superseded,
+        )
+      )
+        throw new Error("unable to recover: Probe path is not current");
+      await runProbe(restoredProbe);
+    }
     // Reconcile an already published Probe before opening another Session.
     if (!expected && pendingProbe(stage)) {
       const file = stage.probe!.path;
@@ -301,6 +327,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
           });
         }
         saveIdentity(await validateIdentity(ref));
+        stage.probe!.completed = true;
         expected = sessionid();
         await persist();
       }
@@ -310,20 +337,12 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     if (!sessionid()) {
       await open();
     }
-    let reconciled: R | undefined;
-    const validateBusiness = () =>
-      validateAssignmentHandoff(
-        conversation,
-        stage.invocation!.path,
-        input.accept,
-      );
-    const recheckBusiness = async () => {
-      if (reconciled !== undefined) return true;
-      const observed = await validateBusiness();
-      if (observed.kind !== "valid") return false;
-      reconciled = observed.result;
-      return true;
-    };
+    const business = observeAssignment(
+      conversation,
+      () => stage.invocation!.path,
+      input.accept,
+    );
+    const recheckBusiness = () => business.recheck();
     const businessSubmission = assignmentSubmission({
       state: stage,
       conversation,
@@ -338,22 +357,26 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       prepareRetry: async () => {
         await open(recheckBusiness);
         return (
-          reconciled !== undefined ||
+          business.result !== undefined ||
           !input.beforeDispatch ||
           (await input.beforeDispatch())
         );
       },
     });
-    const submitWork = async (text: string) => {
-      await open();
+    const submitWork = async (text: string, recheck = false) => {
+      await open(recheck ? recheckBusiness : undefined);
+      if (business.result !== undefined) return true;
       if (input.beforeDispatch && !(await input.beforeDispatch())) return false;
       signal?.throwIfAborted();
       conversation.check();
-      await businessSubmission.submit({
-        text,
-        assignmentId: stage.assignmentId ?? stage.invocation!.invocation_id,
-        handoffPath: stage.invocation!.path,
-      });
+      await businessSubmission.submit(
+        {
+          text,
+          assignmentId: stage.assignmentId ?? stage.invocation!.invocation_id,
+          handoffPath: stage.invocation!.path,
+        },
+        recheck,
+      );
       return true;
     };
     let resumeIfMissing = stage.invocation !== undefined;
@@ -375,43 +398,85 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     for (;;) {
       signal?.throwIfAborted();
       if (opened) conversation.check();
-      const observed =
-        reconciled === undefined
-          ? await validateBusiness()
-          : { kind: "valid" as const, result: reconciled };
+      const observed = await business.observe();
+      const kind = requiredFollowup(stage, conversation, observed);
+      if (kind) {
+        resumeIfMissing = false;
+        const reason =
+          observed.kind === "invalid"
+            ? observed.error instanceof Error
+              ? observed.error.message
+              : String(observed.error)
+            : "Invalid or missing Handoff";
+        const file = stage.invocation.path;
+        let eligible = true;
+        const retry = await authorizeFollowup({
+          state: stage,
+          kind,
+          limit:
+            kind === "recovery"
+              ? loaded.config.agentRecoveryLimit
+              : loaded.config.handoffCorrectionLimit,
+          conversation,
+          persist,
+          operator,
+          scope: submissionScope(stage.assignmentId),
+          file,
+          prepare: async () => {
+            await open(recheckBusiness);
+            if (business.result === undefined && input.beforeDispatch)
+              eligible = await input.beforeDispatch();
+          },
+          recheck: () => business.recheck(kind),
+        });
+        if (!eligible) return;
+        if (!retry) continue;
+        if (kind === "correction") {
+          conversation.settleAssignment();
+          operator.write(`Invalid ${name} handoff: ${reason}`);
+          stage.superseded.push(file);
+          stage.invocation = {
+            invocation_id: randomUUID(),
+            path: assignment(purpose),
+          };
+          stage.pendingPrompt = renderPrompt(handoffCorrectionInstructions, {
+            name,
+            reason,
+            path: JSON.stringify(stage.invocation.path),
+          });
+          show(stage.invocation.path);
+        } else {
+          stage.pendingPrompt = renderPrompt(recoveryInstructions, {
+            name,
+            path: JSON.stringify(file),
+          });
+        }
+        await persist();
+        await businessSubmission.submit(
+          {
+            text: stage.pendingPrompt,
+            assignmentId: stage.assignmentId,
+            handoffPath: stage.invocation.path,
+          },
+          () => business.recheck(kind),
+          () => {
+            stage.budget![kind]--;
+          },
+        );
+        continue;
+      }
       if (observed.kind === "missing" && stage.pendingPrompt !== undefined) {
-        if (!(await submitWork(stage.pendingPrompt))) return;
+        if (!(await submitWork(stage.pendingPrompt, true))) return;
         resumeIfMissing = false;
         continue;
       }
       if (
         resumeIfMissing &&
         observed.kind === "missing" &&
-        !(await submitWork(resumeInstructions))
+        !(await submitWork(resumeInstructions, true))
       )
         return;
       resumeIfMissing = false;
-      if (observed.kind === "invalid") {
-        const reason =
-          observed.error instanceof Error
-            ? observed.error.message
-            : String(observed.error);
-        conversation.settleAssignment();
-        operator.write(`Invalid ${name} handoff: ${reason}`);
-        stage.superseded.push(stage.invocation.path);
-        stage.invocation = {
-          invocation_id: randomUUID(),
-          path: assignment(purpose),
-        };
-        stage.pendingPrompt = renderPrompt(handoffCorrectionInstructions, {
-          name,
-          reason,
-          path: JSON.stringify(stage.invocation.path),
-        });
-        await persist();
-        show(stage.invocation.path);
-        continue;
-      }
       if (observed.kind === "valid") {
         conversation.revoke();
         stage.result = observed.result;
@@ -428,7 +493,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         }
         return;
       }
-      if (reconciled === undefined)
+      if (business.result === undefined)
         await conversation.waitForHandoffPoll(clock);
     }
   } catch (error) {

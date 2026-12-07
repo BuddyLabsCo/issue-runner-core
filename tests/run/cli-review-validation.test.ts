@@ -187,10 +187,17 @@ for (const scenario of [
   });
 }
 
-await test("Review handoffs containing commits receive immediate feedback for every new publication", async (t) => {
+await test("Review handoffs containing commits pause after bounded immediate feedback", async (t) => {
   const legacy = { agentRetry: 1, agentRetryDelay: [300, 300] };
   const fixture = await reviewRun(t, 1, { ...validConfig, ...legacy });
   const paths: string[] = [];
+  let pauses = 0;
+  fixture.dependencies.operator.pause = (message) => {
+    assert.match(message, /correction budget exhausted/u);
+    assert.equal(paths.length, 4);
+    pauses++;
+    return Promise.resolve("");
+  };
   fixture.reviewState.onReview = async (round) => {
     paths.push(round.invocation!.path);
     await publish(round.invocation!.path, {
@@ -212,6 +219,7 @@ await test("Review handoffs containing commits receive immediate feedback for ev
   };
   assert.match((await fixture.run()).summary.tickets![0]!.detail, /CI-ready/u);
   assert.equal(paths.length, 6);
+  assert.equal(pauses, 1);
   assert.equal(new Set(paths).size, 6);
   const submissions = fixture.state.submissions.filter(
     ({ text }) =>

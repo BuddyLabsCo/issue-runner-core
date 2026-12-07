@@ -162,9 +162,7 @@ export async function reopenPrimaryTab(
           );
         return identity;
       };
-      const retained = progress.manualProbe?.uncertainSubmission
-        ? progress.manualProbe
-        : undefined;
+      const retained = progress.manualProbe;
       if (retained) context.retained?.set(retained.path, undefined);
       let identity = retained ? undefined : await open();
       let restoring = retained;
@@ -177,6 +175,7 @@ export async function reopenPrimaryTab(
           persist,
           ...(context.signal ? { decisionSignal: context.signal } : {}),
           issue: input.number,
+          limits: loaded.config,
           ...(restoring ? { restored: restoring } : {}),
           scope: (assignmentId) => ({
             kind: "issue",
@@ -194,13 +193,13 @@ export async function reopenPrimaryTab(
             await open();
             return true;
           },
-          next: async (assignmentId) => {
+          next: async (assignmentId, previous) => {
             await open();
             const file = path.join(
               directory,
               `${input.number}-manual-probe-${randomUUID()}.json`,
             );
-            progress.manualProbe = { path: file, assignmentId };
+            progress.manualProbe = { ...previous, path: file, assignmentId };
             context.retained?.set(file, undefined);
             await persist();
             await audit("started", null, file);

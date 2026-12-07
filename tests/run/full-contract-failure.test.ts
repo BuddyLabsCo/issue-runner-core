@@ -12,7 +12,7 @@ import {
 } from "../support/implementation-run.ts";
 
 await test(
-  "five-Issue Run retries a Reservation while Agent corrections continue beyond the old budget",
+  "five-Issue Run retries a Reservation while bounded Agent corrections require explicit retry",
   { timeout: 30_000 },
   async (t) => {
     const fixture = await fiveIssueRun(t);
@@ -27,6 +27,13 @@ await test(
     const terminal: TestTerminal = fixture.dependencies.terminalPlugin;
     const submit = terminal.onInput.bind(terminal);
     const invalidPaths: string[] = [];
+    let pauses = 0;
+    fixture.dependencies.operator.pause = async (message) => {
+      assert.match(message, /correction budget exhausted/u);
+      assert.equal(invalidPaths.length, 4);
+      pauses++;
+      return "";
+    };
     let correctedTab: object | undefined;
     terminal.onInput = async (tab, text, chord) => {
       if (fixture.tabs.get(tab)!.cwd.endsWith("ticket-52")) {
@@ -68,7 +75,7 @@ await test(
     assert.deepEqual(saved.superseded, invalidPaths.slice(0, 5));
     assert.equal(saved.roles.implement?.sessionid, "native-52");
     assert.deepEqual(fixture.integrations, [51, 52, 53, 100, 54, 101, 55]);
-    assert.deepEqual(fixture.dependencies.pauses, []);
+    assert.equal(pauses, 1);
     assert.equal(fixture.active.size, 0);
     for (const file of invalidPaths)
       await assert.rejects(access(file), { code: "ENOENT" });

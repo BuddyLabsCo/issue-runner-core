@@ -4,11 +4,14 @@ import { renderPrompt } from "../prompts/load.ts";
 import {
   probeInstructions,
   probeCorrectionInstructions,
+  probeRecoveryInstructions,
 } from "../prompts/session.ts";
 import type { ProbeProgress } from "../recovery.ts";
 import {
   assignmentSubmission,
-  validateAssignmentHandoff,
+  authorizeFollowup,
+  requiredFollowup,
+  observeAssignment,
 } from "./submission.ts";
 
 export function probeReference(text: string): unknown {
@@ -25,7 +28,8 @@ export async function probeSession(
   > & {
     issue: number;
     restored?: ProbeProgress;
-    next: (id: string) => Promise<ProbeProgress>;
+    next: (id: string, previous?: ProbeProgress) => Promise<ProbeProgress>;
+    limits: { agentRecoveryLimit: number; handoffCorrectionLimit: number };
     validateIdentity: (ref: unknown) => string | Promise<string>;
     waitForHandoffPoll: () => Promise<void>;
     observe?: (
@@ -35,71 +39,121 @@ export async function probeSession(
   },
 ): Promise<string> {
   const id = input.restored?.assignmentId ?? randomUUID();
-  let restored = input.restored;
-  let reason: string | undefined;
-  for (;;) {
-    input.conversation.check();
-    const state = restored ?? (await input.next(id));
-    const file = state.path;
-    let reconciled: string | undefined;
-    const validate = () =>
-      validateAssignmentHandoff(input.conversation, file, (text) =>
-        input.validateIdentity(probeReference(text)),
-      );
-    const submission = assignmentSubmission({
+  let state = input.restored ?? (await input.next(id));
+  const evidence = observeAssignment(
+    input.conversation,
+    () => state.path,
+    (text) => input.validateIdentity(probeReference(text)),
+  );
+  const submission = () =>
+    assignmentSubmission({
       ...input,
       state,
-      recheck: async () => {
-        if (reconciled !== undefined) return true;
-        const observed = await validate();
-        if (observed.kind !== "valid") return false;
-        reconciled = observed.result;
-        return true;
-      },
+      recheck: () => evidence.recheck(),
     });
-    if (restored) {
-      await submission.resolve();
-      restored = undefined;
-    } else {
-      const text = renderPrompt(probeInstructions, {
-        correction: reason
-          ? renderPrompt(probeCorrectionInstructions, { reason })
-          : "",
-        issue: String(input.issue),
-        temporary: JSON.stringify(`${file}.tmp`),
-        path: JSON.stringify(file),
-      });
-      await submission.submit({ text, assignmentId: id, handoffPath: file });
-    }
-    const observe = async () => {
-      for (;;) {
-        input.conversation.check();
-        const observed =
-          reconciled === undefined
-            ? await validate()
-            : { kind: "valid" as const, result: reconciled };
-        if (observed.kind === "valid") {
-          input.conversation.settleAssignment();
-          return observed.result;
-        }
-        if (observed.kind === "invalid") {
-          if (
-            observed.error instanceof Error &&
-            observed.error.message.startsWith("unable to recover")
-          )
-            throw observed.error;
-          reason =
-            observed.error instanceof Error
+  const submit = (
+    text: string,
+    check: boolean | (() => Promise<boolean>) = false,
+    onSkipped?: () => void,
+  ) =>
+    submission().submit(
+      { text, assignmentId: id, handoffPath: state.path },
+      check,
+      onSkipped,
+    );
+  const prompt = (reason?: string) =>
+    renderPrompt(probeInstructions, {
+      correction: reason
+        ? renderPrompt(probeCorrectionInstructions, { reason })
+        : "",
+      issue: String(input.issue),
+      temporary: JSON.stringify(`${state.path}.tmp`),
+      path: JSON.stringify(state.path),
+    });
+  const recoveryPrompt = () =>
+    renderPrompt(probeRecoveryInstructions, {
+      temporary: JSON.stringify(`${state.path}.tmp`),
+      path: JSON.stringify(state.path),
+    });
+  let resumeIfMissing =
+    input.restored !== undefined &&
+    !state.uncertainSubmission &&
+    !state.budget?.exhausted;
+  if (state.uncertainSubmission) await submission().resolve();
+  else if (!input.restored) await submit(prompt());
+  const observe = async () => {
+    for (;;) {
+      input.conversation.check();
+      const observed = await evidence.observe();
+      const kind = requiredFollowup(state, input.conversation, observed);
+      if (kind) {
+        resumeIfMissing = false;
+        if (
+          observed.kind === "invalid" &&
+          observed.error instanceof Error &&
+          observed.error.message.startsWith("unable to recover")
+        )
+          throw observed.error;
+        const reason =
+          observed.kind === "invalid"
+            ? observed.error instanceof Error
               ? observed.error.message
-              : String(observed.error);
+              : String(observed.error)
+            : "Invalid Probe Handoff";
+        if (
+          !(await authorizeFollowup({
+            ...input,
+            state,
+            kind,
+            limit:
+              kind === "recovery"
+                ? input.limits.agentRecoveryLimit
+                : input.limits.handoffCorrectionLimit,
+            scope: input.scope(id),
+            file: state.path,
+            prepare: async () => {
+              if (!(await input.prepareRetry()))
+                throw new Error(
+                  "unable to recover: missing exact native Session for Probe recovery",
+                );
+            },
+            recheck: () => evidence.recheck(kind),
+          }))
+        )
+          continue;
+        if (kind === "correction") {
           input.conversation.settleAssignment();
-          input.rejected(file, reason);
-          return undefined;
+          input.rejected(state.path, reason);
+          state = await input.next(id, state);
+          await submit(prompt(reason), true, () => {
+            state.budget!.correction--;
+          });
+        } else {
+          await submit(
+            recoveryPrompt(),
+            () => evidence.recheck("recovery"),
+            () => {
+              state.budget!.recovery--;
+            },
+          );
         }
-        await input.waitForHandoffPoll();
+        continue;
       }
-    };
-    const result = await (input.observe ? input.observe(observe) : observe());
-    if (result !== undefined) return result;
-  }
+      if (observed.kind === "valid") {
+        input.conversation.settleAssignment();
+        return observed.result;
+      }
+      if (resumeIfMissing) {
+        resumeIfMissing = false;
+        if (!(await input.prepareRetry()))
+          throw new Error(
+            "unable to recover: missing exact native Session for Probe continuation",
+          );
+        await submit(recoveryPrompt(), true);
+        continue;
+      }
+      await input.waitForHandoffPoll();
+    }
+  };
+  return (await (input.observe ? input.observe(observe) : observe()))!;
 }
