@@ -31,6 +31,16 @@ await test(
   "MCP discovers independent Runs even during audit initialization Pause",
   { timeout: 90000 },
   async (t) => {
+    const client = new Client({ name: "supervisor-test", version: "1" });
+    const stopRuns: (() => Promise<void>)[] = [];
+    // Stop the processes before removing their working directories on Windows.
+    t.after(async () => {
+      try {
+        await client.close();
+      } finally {
+        await Promise.all(stopRuns.map((stop) => stop()));
+      }
+    });
     const home = await mkdtemp(join(tmpdir(), "runner-mcp-home-"));
     t.after(() => rm(home, { recursive: true, force: true }));
     const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<
@@ -69,7 +79,7 @@ await test(
       const exited = new Promise<number | null>((resolve) =>
         child.once("close", resolve),
       );
-      t.after(async () => {
+      stopRuns.push(async () => {
         child.kill();
         await exited;
       });
@@ -82,8 +92,6 @@ await test(
       cwd: home,
       stderr: "pipe",
     });
-    const client = new Client({ name: "supervisor-test", version: "1" });
-    t.after(() => client.close());
     let mcpDiagnostics = "";
     transport.stderr!.on("data", (chunk: Buffer) => {
       mcpDiagnostics += chunk.toString();

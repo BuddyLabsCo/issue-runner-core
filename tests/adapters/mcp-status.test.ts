@@ -23,6 +23,16 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
       : `MCP retains the ${scenario} Run snapshot until a key exits`,
     { timeout: 30000 },
     async (t) => {
+      const client = new Client({ name: "status-test", version: "1" });
+      let stopRun = () => Promise.resolve();
+      // Windows cannot remove a subprocess's working directory before it exits.
+      t.after(async () => {
+        try {
+          await client.close();
+        } finally {
+          await stopRun();
+        }
+      });
       const { root, directory } = await createProject(t, {
         ...validConfig,
         maxBatchSize: scenario === "cancelled" ? 2 : 1,
@@ -61,11 +71,10 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
       const exited = new Promise<number | null>((resolve) =>
         child.once("close", resolve),
       );
-      t.after(async () => {
+      stopRun = async () => {
         child.kill("SIGKILL");
         await exited;
-      });
-      const client = new Client({ name: "status-test", version: "1" });
+      };
       await client.connect(
         new StdioClientTransport({
           command: process.execPath,
@@ -74,7 +83,6 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
           cwd: home,
         }),
       );
-      t.after(() => client.close());
       const until = async (check: () => Promise<RunStatus | undefined>) => {
         for (let i = 0; i < 200; i++) {
           const status = await check();
