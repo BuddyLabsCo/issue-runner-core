@@ -5,8 +5,14 @@ import type { TerminalConfirmations } from "./confirmations.ts";
 import type { OperationProgress } from "../recovery.ts";
 import type { Clock, OperatorIO, RetryPolicy } from "./contracts.ts";
 
-export function sanitizePauseText(message: string): string {
-  return stripVTControlCharacters(message)
+export function sanitizePauseText(message: unknown): string {
+  let text: string;
+  try {
+    text = String(message);
+  } catch {
+    return "Unprintable diagnostic";
+  }
+  return stripVTControlCharacters(text)
     .replace(/https?:\/\/[^\s/@]+@/giu, "https://[redacted]@")
     .replace(/(?:gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+)/giu, "[redacted]")
     .replace(

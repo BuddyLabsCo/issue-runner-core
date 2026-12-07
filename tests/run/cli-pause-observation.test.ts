@@ -12,6 +12,7 @@ import {
   implementationProgress,
 } from "../support/implementation-run.ts";
 import { child, parentDeliveryRun } from "../support/parent-run.ts";
+import { observeNotifications } from "../support/scripted-adapter.ts";
 
 await test(
   "a queued Run Pause permits in-flight Handoff acceptance, persistence and Session cleanup",
@@ -49,6 +50,7 @@ await test(
       };
       return adapter;
     };
+    const notifications = observeNotifications(fixture.dependencies);
     const assignmentStarted = deferred<void>();
     const issuePaused = deferred<void>();
     const runQueued = deferred<void>();
@@ -67,6 +69,7 @@ await test(
       },
       pause(message: string) {
         assert.match(message, /Issue #51.*inspection unavailable/);
+        assert.doesNotMatch(message, /ghp_secret/);
         issuePaused.resolve();
         return answer.promise;
       },
@@ -79,7 +82,7 @@ await test(
       if (!failed && input.worktree.endsWith("ticket-51")) {
         failed = true;
         await assignmentStarted.promise;
-        throw new Error("inspection unavailable");
+        throw new Error("inspection unavailable ghp_secret");
       }
       return inspect(input);
     };
@@ -135,6 +138,29 @@ await test(
       assert.equal(run!.scope.kind, "run");
       assert.equal(run!.operation, "audit_write");
       assert.equal(run!.state, "queued");
+      assert.equal(notifications.length, 2);
+      for (const { notification, status } of notifications) {
+        assert.equal(notification.type, "pause");
+        assert.ok(status);
+        assert.equal(notification.runId, status.run.runId);
+        assert.deepEqual(
+          notification.pause,
+          status.pauses.find(
+            ({ pauseId }) => pauseId === notification.pause.pauseId,
+          ),
+        );
+      }
+      assert.deepEqual(
+        notifications.map(
+          ({ notification }) =>
+            notification.type === "pause" && notification.pause,
+        ),
+        [issue, run],
+      );
+      assert.match(
+        issue!.reason.message,
+        /inspection unavailable \[redacted\]/,
+      );
       releaseHandoff.resolve();
       await sessionClosed.promise;
       const checkpoint = await implementationProgress(fixture.directory, 52);
@@ -143,8 +169,10 @@ await test(
       assert.equal(checkpoint.publication, undefined);
       assert.deepEqual(fixture.dispatched, [52]);
       assert.equal(control.pauses.length, 2);
-      await control.respondToPause(control.runId, run!.pauseId, "retry");
       await control.respondToPause(control.runId, issue!.pauseId, "retry");
+      assert.equal(control.pauses[0]?.state, "active");
+      assert.equal(notifications.length, 2, "promotion does not notify");
+      await control.respondToPause(control.runId, run!.pauseId, "retry");
       answer.resolve("q");
       assert.equal((await running).summary.outcome, "succeeded");
       assert.deepEqual([...fixture.dispatched].sort(), [51, 52, 53]);

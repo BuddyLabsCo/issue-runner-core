@@ -299,6 +299,10 @@ export async function runDocumentation(
     maintenance.phase = "completed";
     await persist();
     context.progress?.maintenanceCleanup.delete(maintenance.ticket!);
+    context.batchCompleted?.(
+      [maintenance.ticket!],
+      "Documentation Maintenance completed",
+    );
     return result;
   } catch (error) {
     if (
