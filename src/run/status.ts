@@ -103,7 +103,6 @@ export class RunProgress {
   snapshot(
     run: RunIdentity,
     control: TerminalConfirmations,
-    signal: AbortSignal,
     logPath: string | null,
     final?: { summary: RunSummary; finishedAt: string },
   ): RunStatus {
@@ -159,7 +158,7 @@ export class RunProgress {
       run,
       state: final
         ? "completed"
-        : signal.aborted
+        : control.cancelling
           ? "cancelling"
           : pauses.some(({ scope }) => scope.kind === "run")
             ? "paused"

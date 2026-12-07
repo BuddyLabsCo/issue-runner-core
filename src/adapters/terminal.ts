@@ -73,13 +73,14 @@ export class TerminalOperator implements OperatorIO {
     waiting.terminal.prompt(true);
   }
 
-  async waitForExit(): Promise<void> {
+  async waitForExit(exitSignal?: AbortSignal): Promise<void> {
+    const signal =
+      this.signal && exitSignal
+        ? AbortSignal.any([this.signal, exitSignal])
+        : (exitSignal ?? this.signal);
+    if (signal?.aborted) return;
     this.write("Press any key to exit");
-    if (
-      this.signal?.aborted ||
-      this.input.readableEnded ||
-      this.input.destroyed
-    )
+    if (signal?.aborted || this.input.readableEnded || this.input.destroyed)
       return;
     const raw = this.input.isRaw ?? false;
     try {
@@ -89,13 +90,13 @@ export class TerminalOperator implements OperatorIO {
           this.input.off("data", finish);
           this.input.off("end", finish);
           this.input.off("error", finish);
-          this.signal?.removeEventListener("abort", finish);
+          signal?.removeEventListener("abort", finish);
           resolve();
         };
         this.input.once("data", finish);
         this.input.once("end", finish);
         this.input.once("error", finish);
-        this.signal?.addEventListener("abort", finish, { once: true });
+        signal?.addEventListener("abort", finish, { once: true });
         this.input.resume();
       });
     } finally {

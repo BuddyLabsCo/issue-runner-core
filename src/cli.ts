@@ -47,8 +47,8 @@ export interface CliDependencies extends CliOptions {
   codeHost?: CodeHost;
   gitWorkspace?: GitWorkspace;
   signal?: AbortSignal;
-  waitForExit?(): Promise<void>;
-  registerRun?(getRun: () => RunStatus): Promise<() => Promise<void>>;
+  waitForExit?(signal: AbortSignal): Promise<void>;
+  registerRun?: typeof registerLiveRun;
   onPauseControl?(control: TerminalConfirmations): void;
 }
 
@@ -80,7 +80,7 @@ export async function launchCli(
       ...workflow,
       launchDirectory: process.cwd(),
       operator,
-      waitForExit: () => operator.waitForExit(),
+      waitForExit: (signal) => operator.waitForExit(signal),
       signal: controller.signal,
       registerRun: registerLiveRun,
     });
@@ -409,14 +409,14 @@ export async function executeRun(
     const control = confirmations;
     let finalSnapshot: RunStatus | undefined;
     completeSnapshot = (summary) => {
-      finalSnapshot = progress.snapshot(identity, control, signal, logPath, {
+      finalSnapshot = progress.snapshot(identity, control, logPath, {
         summary,
         finishedAt: clock.now().toISOString(),
       });
     };
     unregister = await dependencies.registerRun?.(
-      () =>
-        finalSnapshot ?? progress.snapshot(identity, control, signal, logPath),
+      () => finalSnapshot ?? progress.snapshot(identity, control, logPath),
+      control,
     );
     dependencies.onPauseControl?.(confirmations);
     await supervisedAuditWrite(() => audit.create(), operator, signal);
@@ -494,17 +494,14 @@ export async function executeRun(
     summary = failed;
     return { exitCode: 1, summary: failed, logPath };
   } finally {
-    confirmations?.finish();
+    const cancelled =
+      summary?.outcome === "cancelled" || dependencies.signal?.aborted;
+    confirmations?.finish(cancelled);
     finished = true;
     try {
-      if (
-        unregister &&
-        summary &&
-        summary.outcome !== "cancelled" &&
-        !dependencies.signal?.aborted
-      ) {
+      if (unregister && summary && !cancelled) {
         completeSnapshot?.(summary);
-        await dependencies.waitForExit?.();
+        await dependencies.waitForExit?.(confirmations!.exitSignal);
       }
     } finally {
       await dispose();

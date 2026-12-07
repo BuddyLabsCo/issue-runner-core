@@ -29,7 +29,7 @@ if (args[0] === "mcp") {
   const children =
     scenario === "success"
       ? [child(51), child(52, { state: "closed", stateReason: "completed" })]
-      : scenario === "cancelled"
+      : ["cancelled", "interrupted"].includes(scenario)
         ? [child(51), child(52)]
         : [child(51)];
   const { dependencies } = parentDeliveryDependencies(
@@ -61,6 +61,7 @@ if (args[0] === "mcp") {
     };
   } else if (scenario === "cancelled") {
     dependencies.gitWorkspace.fetchTargetBranch = async () => {
+      console.log("Fetch attempt");
       throw new Error("shared branch unavailable");
     };
   }
@@ -77,8 +78,13 @@ if (args[0] === "mcp") {
     dependencies.terminalPlugin,
   );
   dependencies.terminalPlugin.onInput = async (tab, message) => {
-    if (message.startsWith("Implementation assignment"))
+    if (message.startsWith("Implementation assignment")) {
+      if (scenario === "interrupted" && tabs.get(tab) === 52)
+        return new Promise<void>(() => {
+          // Simulate an unfinished Agent submission without keeping the process alive.
+        });
       await gate(`release-agent-${tabs.get(tab)}`);
+    }
     await send(tab, message);
   };
   const close = dependencies.terminalPlugin.closeTab.bind(
@@ -105,7 +111,8 @@ if (args[0] === "mcp") {
       ...adapter,
       async dispose() {
         console.log("Adapter disposal started");
-        if (scenario === "cancelled") await gate("release-disposal");
+        if (["cancelled", "interrupted"].includes(scenario))
+          await gate("release-disposal");
         await adapter.dispose();
         console.log("Adapter disposal complete");
       },
@@ -119,11 +126,17 @@ if (args[0] === "mcp") {
     tracker: {
       ...fixture.tracker,
       getTicket: () => Promise.reject(new Error("Issue unavailable")),
+      async getParent(_repository, number) {
+        return { number, state: "closed", stateReason: "completed" };
+      },
     },
     codeHost: {
       ...fixture.codeHost,
-      resolveTargetBranch: () =>
-        Promise.reject(new Error("Branch unavailable")),
+      async resolveTargetBranch() {
+        if (!existsSync(join(process.cwd(), "release-branch")))
+          throw new Error("Branch unavailable");
+        return "resolved-branch";
+      },
     },
   });
 }

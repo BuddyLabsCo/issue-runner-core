@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, readFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,17 +10,25 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createProject, validConfig } from "../support/cli-project.ts";
 import { implementationProgress } from "../support/implementation-run.ts";
-import type { LiveRun, RunStatus } from "../../src/adapter.ts";
+import type { ErrorDetail, LiveRun, RunStatus } from "../../src/adapter.ts";
 
 const platform = fileURLToPath(
   new URL("../fixtures/mcp-platform.ts", import.meta.url),
 );
 
-for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
+for (const scenario of [
+  "success",
+  "failed",
+  "manual",
+  "cancelled",
+  "interrupted",
+] as const) {
   await test(
     scenario === "cancelled"
       ? "MCP observes FIFO Pauses and cancellation through disposal"
-      : `MCP retains the ${scenario} Run snapshot until a key exits`,
+      : scenario === "interrupted"
+        ? "MCP end retains verified deliveries and unfinished resources"
+        : `MCP retains the ${scenario} Run snapshot until exit`,
     { timeout: 30000 },
     async (t) => {
       const client = new Client({ name: "status-test", version: "1" });
@@ -131,7 +139,63 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
           ],
         );
         assert.equal(queued.pauses[0]?.pauseId, local.pauses[0]?.pauseId);
-        child.stdin.write("q\n");
+        const respond = (pauseId: string, action: string) =>
+          client.callTool({
+            name: "respondToPause",
+            arguments: { runId, pauseId, action },
+          });
+        const [active, waiting] = queued.pauses;
+        assert.deepEqual(
+          (await respond(waiting!.pauseId, "retry")).content,
+          [],
+        );
+        const retried = await until(async () => {
+          const status = await read();
+          return status?.pauses.length === 2 &&
+            status.pauses[1]?.pauseId !== waiting!.pauseId
+            ? status
+            : undefined;
+        });
+        assert.equal(retried.pauses[0]?.pauseId, active.pauseId);
+        assert.equal(output.match(/Fetch attempt/gu)?.length, 2);
+        const competing = respond(active.pauseId, "skip");
+        child.stdin.write("s\n");
+        const result = await competing;
+        if (result.isError)
+          assert.equal(
+            (result.structuredContent as ErrorDetail).code,
+            "PAUSE_NOT_FOUND",
+          );
+        else assert.deepEqual(result.content, []);
+        const promoted = await until(async () => {
+          const status = await read();
+          return status?.pauses.length === 1 &&
+            status.issues.some(
+              ({ issue, outcome, detail }) =>
+                issue.issueNumber === 51 &&
+                outcome === "incomplete" &&
+                detail?.includes("skipped"),
+            )
+            ? status
+            : undefined;
+        });
+        assert.equal(promoted.pauses[0]?.pauseId, retried.pauses[1]?.pauseId);
+        const late = await respond(active.pauseId, "retry");
+        assert.equal(
+          (late.structuredContent as ErrorDetail).code,
+          "PAUSE_NOT_FOUND",
+        );
+        child.stdin.write("s\n");
+        await until(async () =>
+          output.includes("Unsupported input.") ? read() : undefined,
+        );
+        assert.deepEqual(await read(), promoted);
+        assert.equal(output.match(/Fetch attempt/gu)?.length, 2);
+        const end = () =>
+          client.callTool({ name: "endRun", arguments: { runId } });
+        const accepted = await end();
+        assert.deepEqual(accepted.content, []);
+        assert.equal(accepted.structuredContent, undefined);
         const cancelling = await until(async () => {
           const status = await read();
           return status?.state === "cancelling" &&
@@ -140,6 +204,20 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
             : undefined;
         });
         assert.deepEqual(cancelling.pauses, []);
+        const rejected = await client.callTool({
+          name: "respondToPause",
+          arguments: {
+            runId,
+            pauseId: queued.pauses[0].pauseId,
+            action: "retry",
+          },
+        });
+        assert.equal(rejected.isError, true);
+        assert.equal(
+          (rejected.structuredContent as ErrorDetail | undefined)?.code,
+          "RUN_CANCELLING",
+        );
+        assert.deepEqual((await end()).content, []);
         assert.doesNotMatch(output, /Press any key to exit/u);
         await release("release-disposal");
         assert.equal(await exited, 1);
@@ -199,8 +277,46 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
             phase: "pending",
           },
         );
-      } else assert.equal(active.issues.length, 1);
+      } else
+        assert.equal(active.issues.length, scenario === "interrupted" ? 2 : 1);
       await release("release-agent-51");
+      if (scenario === "interrupted") {
+        const second = await activeIssue(52);
+        const delivered = second.issues.find(
+          ({ issue }) => issue.issueNumber === 51,
+        )!;
+        assert.equal(delivered.outcome, "completed");
+        assert.ok(delivered.pullRequest);
+        const unfinished = second.issues.find(
+          ({ issue }) => issue.issueNumber === 52,
+        )!;
+        const accepted = await client.callTool({
+          name: "endRun",
+          arguments: { runId },
+        });
+        assert.deepEqual(accepted.content, []);
+        const cancelling = await until(async () => {
+          const status = await read();
+          return status?.state === "cancelling" &&
+            output.includes("Adapter disposal started")
+            ? status
+            : undefined;
+        });
+        assert.deepEqual(
+          cancelling.issues.find(({ issue }) => issue.issueNumber === 51),
+          delivered,
+        );
+        const retained = await implementationProgress(directory, 52);
+        assert.equal(retained.execution_id, unfinished.issue.executionId);
+        await access(retained.worktree);
+        assert.doesNotMatch(output, /Session cleanup complete 52/u);
+        assert.doesNotMatch(output, /Press any key to exit/u);
+        await release("release-disposal");
+        assert.equal(await exited, 1);
+        assert.equal(output.match(/Adapter disposal complete/gu)?.length, 1);
+        await access(retained.worktree);
+        return;
+      }
       if (scenario === "success") {
         await activeIssue(52);
         await release("release-agent-52");
@@ -305,7 +421,24 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
       assert.deepEqual(await read(), final);
       assert.doesNotMatch(output, /Adapter disposal started/u);
       assert.equal(child.exitCode, null);
-      child.stdin.write("x");
+      const rejected = await client.callTool({
+        name: "respondToPause",
+        arguments: { runId, pauseId: "old-pause", action: "retry" },
+      });
+      assert.equal(rejected.isError, true);
+      assert.equal(
+        (rejected.structuredContent as ErrorDetail | undefined)?.code,
+        "RUN_COMPLETED",
+      );
+      if (scenario === "manual") child.stdin.write("x");
+      else {
+        const accepted = await client.callTool({
+          name: "endRun",
+          arguments: { runId },
+        });
+        assert.deepEqual(accepted.content, []);
+        assert.equal(accepted.structuredContent, undefined);
+      }
       assert.equal(await exited, scenario === "success" ? 0 : 1);
       assert.equal(output.match(/Adapter disposal complete/gu)?.length, 1);
       assert.equal(

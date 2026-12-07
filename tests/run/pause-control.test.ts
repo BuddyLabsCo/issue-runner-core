@@ -199,3 +199,57 @@ await test("cancellation consumes the Run and invalidates queued decisions", asy
     { code: "RUN_CANCELLING" },
   );
 });
+
+await test("end acknowledges once, invalidates every Pause and stops admission before cancellation", async () => {
+  const run = new AbortController();
+  let cancellations = 0;
+  const control = new TerminalConfirmations(
+    {
+      write() {
+        /* No output needed. */
+      },
+      pause: () =>
+        new Promise(() => {
+          /* Input stays pending. */
+        }),
+    },
+    run.signal,
+    "run-1",
+    () => {
+      cancellations++;
+      run.abort(new Error("cancelled"));
+    },
+  );
+  const details = {
+    scope: { kind: "run" } as const,
+    operation: "fetch",
+    message: "Retry fetch",
+    reason: { code: "FAILED", message: "Fetch failed" },
+    openedAt: "2026-01-01T00:00:00.000Z",
+    allowedActions: ["retry", "cancel"] as const,
+  };
+  const first = assert.rejects(control.open(details), /cancelled/);
+  const second = assert.rejects(control.open(details), /cancelled/);
+  const pauseId = control.pauses[0]!.pauseId;
+  await control.end();
+  await control.end();
+  assert.equal(run.signal.aborted, false);
+  assert.equal(control.cancelling, true);
+  assert.deepEqual(control.pauses, []);
+  await assert.rejects(
+    control.respondToPause(control.runId, pauseId, "retry"),
+    {
+      code: "RUN_CANCELLING",
+    },
+  );
+  const stopped = assert.rejects(
+    control.advance({ kind: "run" }, () => {
+      assert.fail("Admission after end");
+    }),
+    /cancelled/,
+  );
+  await Promise.all([first, second, stopped]);
+  assert.equal(cancellations, 1);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(control.exitSignal.aborted, true);
+});

@@ -7,13 +7,45 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { verifyWindowsRegistryPaths } from "./windows-registry-access.ts";
-import type { LiveRun, RunSelection, RunStatus } from "../adapter.ts";
+import {
+  PauseResponseError,
+  type TerminalConfirmations,
+} from "../run/confirmations.ts";
+import type {
+  ErrorDetail,
+  LiveRun,
+  PauseAction,
+  RunSelection,
+  RunStatus,
+} from "../adapter.ts";
 
 const version = 1;
+export const pauseActions = [
+  "continue",
+  "retry",
+  "restart",
+  "skip",
+  "cancel",
+] as const;
+const controlMessages = {
+  RUN_NOT_FOUND: "Unknown or exited Run",
+  PAUSE_NOT_FOUND: "Pause is no longer unresolved",
+  ACTION_NOT_ALLOWED: "Action is not allowed for this Pause",
+  RUN_CANCELLING: "Run is cancelling",
+  RUN_COMPLETED: "Run has finished",
+} as const;
+
+function controlError(code: unknown): ErrorDetail {
+  const known =
+    typeof code === "string" && Object.hasOwn(controlMessages, code)
+      ? (code as keyof typeof controlMessages)
+      : "RUN_NOT_FOUND";
+  return { code: known, message: controlMessages[known] };
+}
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const tokenPattern = /^[0-9a-f]{64}$/u;
 const registry = () => join(homedir(), ".issue-runner", "active-runs");
@@ -73,14 +105,55 @@ async function verifyConnectionPaths(
     throw new Error("Unsafe registry record");
 }
 
+function acceptWrite(
+  url: string,
+  endpoint: string,
+  control: TerminalConfirmations,
+  response: ServerResponse,
+): void {
+  let decision: Promise<void>;
+  if (url === `${endpoint}/end`) {
+    decision = control.end();
+  } else if (url.startsWith(`${endpoint}/pause?`)) {
+    const params = new URLSearchParams(url.slice(`${endpoint}/pause?`.length));
+    const pauseId = params.get("pauseId");
+    const action = pauseActions.find((value) => value === params.get("action"));
+    if (!pauseId || !action || params.size !== 2) {
+      response.writeHead(400).end();
+      return;
+    }
+    decision = control.respondToPause(control.runId, pauseId, action);
+  } else {
+    response.writeHead(404).end();
+    return;
+  }
+  response.setHeader("x-runner-version", String(version));
+  response.setHeader("cache-control", "no-store");
+  void decision.then(
+    () => response.writeHead(204).end(),
+    (error: unknown) =>
+      response
+        .writeHead(409, { "content-type": "application/json" })
+        .end(
+          JSON.stringify(
+            controlError(
+              error instanceof PauseResponseError ? error.code : undefined,
+            ),
+          ),
+        ),
+  );
+}
+
 export async function registerLiveRun(
   getRun: () => RunStatus,
+  control: TerminalConfirmations,
 ): Promise<() => Promise<void>> {
-  const runId = getRun().run.runId;
+  const runId = control.runId;
   if (!uuid.test(runId)) throw new Error("Invalid live Run ID");
   const root = registry();
   const directory = join(root, runId);
   const token = randomBytes(32).toString("hex");
+  const endpoint = `/runs/${runId}`;
   const server = createServer((request, response) => {
     const supplied = Buffer.from(request.headers.authorization ?? "");
     const expected = Buffer.from(`Bearer ${token}`);
@@ -91,9 +164,7 @@ export async function registerLiveRun(
       response.writeHead(401).end();
     } else if (request.headers["x-runner-version"] !== String(version)) {
       response.writeHead(409).end();
-    } else if (request.method !== "GET" || request.url !== `/runs/${runId}`) {
-      response.writeHead(404).end();
-    } else {
+    } else if (request.method === "GET" && request.url === endpoint) {
       response
         .writeHead(200, {
           "content-type": "application/json",
@@ -101,15 +172,21 @@ export async function registerLiveRun(
           "cache-control": "no-store",
         })
         .end(JSON.stringify(getRun()));
+    } else if (request.method === "POST") {
+      acceptWrite(request.url ?? "", endpoint, control, response);
+    } else {
+      response.writeHead(404).end();
     }
   });
+  // Let accepted writes flush before unregistering, but bound stalled connections.
+  server.setTimeout(2000, (socket) => socket.destroy());
   let created = false;
   const close = async () => {
     if (server.listening) {
       const closed = new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),
       );
-      server.closeAllConnections();
+      server.closeIdleConnections();
       await closed;
     }
     if (created) await rm(directory, { recursive: true, force: true });
@@ -146,10 +223,12 @@ export async function registerLiveRun(
   }
 }
 
-async function discover(
+async function connect(
   root: string,
   runId: string,
-): Promise<RunStatus | undefined> {
+  suffix = "",
+  method = "GET",
+): Promise<Response | undefined> {
   if (!uuid.test(runId)) return;
   try {
     const directory = join(root, runId);
@@ -170,8 +249,9 @@ async function discover(
     )
       return;
     const response = await fetch(
-      `http://127.0.0.1:${record.port}/runs/${runId}`,
+      `http://127.0.0.1:${record.port}/runs/${runId}${suffix}`,
       {
+        method,
         headers: {
           authorization: `Bearer ${record.token}`,
           "x-runner-version": String(version),
@@ -180,11 +260,40 @@ async function discover(
         signal: AbortSignal.timeout(2000),
       },
     );
-    if (
-      !response.ok ||
-      response.headers.get("x-runner-version") !== String(version)
-    )
-      return;
+    if (response.headers.get("x-runner-version") === String(version))
+      return response;
+  } catch {
+    // An invalid or exited record is not evidence about any other Run.
+  }
+}
+
+export async function writeRun(
+  runId: string,
+  decision?: { pauseId: string; action: PauseAction },
+): Promise<ErrorDetail | undefined> {
+  try {
+    const root = registry();
+    await verifyRegistry(root, false);
+    const suffix = decision
+      ? `/pause?${new URLSearchParams(decision)}`
+      : "/end";
+    const response = await connect(root, runId, suffix, "POST");
+    if (response?.status === 204) return;
+    if (response?.status === 409)
+      return controlError(((await response.json()) as ErrorDetail).code);
+  } catch {
+    // Do not expose transport diagnostics or credentials.
+  }
+  return controlError("RUN_NOT_FOUND");
+}
+
+async function discover(
+  root: string,
+  runId: string,
+): Promise<RunStatus | undefined> {
+  try {
+    const response = await connect(root, runId);
+    if (!response?.ok) return;
     const status = (await response.json()) as RunStatus;
     const { run, state } = status;
     if (
