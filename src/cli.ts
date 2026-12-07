@@ -28,7 +28,7 @@ import type { CliOptions } from "./cli-entry.ts";
 import { runProject, liveRunIdentity, type RunSummary } from "./run/run.ts";
 import { RunProgress } from "./run/status.ts";
 import { TerminalConfirmations } from "./run/confirmations.ts";
-import { renderRunReport } from "./run/report.ts";
+import { recordRunCompletion, renderRunReport } from "./run/report.ts";
 import {
   OperatorCancelled,
   sanitizePauseText,
@@ -51,8 +51,8 @@ export interface CliDependencies extends CliOptions {
   codeHost?: CodeHost;
   gitWorkspace?: GitWorkspace;
   signal?: AbortSignal;
-  waitForExit?(): Promise<void>;
-  registerRun?(getRun: () => RunStatus): Promise<() => Promise<void>>;
+  waitForExit?(signal: AbortSignal): Promise<void>;
+  registerRun?: typeof registerLiveRun;
   onPauseControl?(control: TerminalConfirmations): void;
 }
 
@@ -84,7 +84,7 @@ export async function launchCli(
       ...workflow,
       launchDirectory: process.cwd(),
       operator,
-      waitForExit: () => operator.waitForExit(),
+      waitForExit: (signal) => operator.waitForExit(signal),
       signal: controller.signal,
       registerRun: registerLiveRun,
     });
@@ -354,14 +354,14 @@ export async function executeRun(
     const control = confirmations;
     let finalSnapshot: RunStatus | undefined;
     completeSnapshot = (summary) => {
-      finalSnapshot = progress.snapshot(identity, control, signal, logPath, {
+      finalSnapshot = progress.snapshot(identity, control, logPath, {
         summary,
         finishedAt: clock.now().toISOString(),
       });
     };
     unregister = await dependencies.registerRun?.(
-      () =>
-        finalSnapshot ?? progress.snapshot(identity, control, signal, logPath),
+      () => finalSnapshot ?? progress.snapshot(identity, control, logPath),
+      control,
     );
     dependencies.onPauseControl?.(confirmations);
     await supervisedAuditWrite(() => audit.create(), operator, signal);
@@ -399,29 +399,16 @@ export async function executeRun(
       },
     );
     summary = runSummary;
-    const writeFinal = () =>
-      audit.append({
-        timestamp: clock.now().toISOString(),
-        runId: liveRunId,
-        project,
-        parentTicket: runSummary.parentTicket,
-        phase: "complete",
-        operation: "run",
-        target: runSummary.targetBranch,
-        attempt: 1,
-        result: runSummary.outcome,
-        error: null,
-      });
-    if (!signal.aborted)
-      await supervisedAuditWrite(writeFinal, operator, signal);
-    else if (!dependencies.signal?.aborted) {
-      // Cancellation or a shared fault has invalidated all further Pauses.
-      await writeFinal().catch((error: unknown) =>
-        operator.write(`Final audit write failed: ${String(error)}`),
-      );
-    }
+    targetBranch = runSummary.targetBranch;
+    await recordRunCompletion(runSummary, {
+      audit,
+      clock,
+      control,
+      operator,
+      signal,
+      externalSignal: dependencies.signal,
+    });
     dependencies.operator.write(renderRunReport(runSummary));
-    confirmations.finish();
     if (runSummary.outcome !== "cancelled" && !dependencies.signal?.aborted)
       completeSnapshot(runSummary);
     return {
@@ -446,7 +433,7 @@ export async function executeRun(
     };
     summary = failed;
     try {
-      confirmations?.finish();
+      confirmations?.finish(cancelled);
       if (!cancelled) completeSnapshot?.(failed);
     } catch {
       /* Abnormal exit may prevent a final snapshot. */
@@ -501,7 +488,8 @@ export async function executeRun(
             }
           }
         }
-        if (unregister && !abnormal) await dependencies.waitForExit?.();
+        if (unregister && !abnormal)
+          await dependencies.waitForExit?.(confirmations!.exitSignal);
       }
     } finally {
       await dispose();

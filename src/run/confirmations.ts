@@ -45,7 +45,7 @@ function actionFor(
   }
 }
 
-class PauseResponseError extends Error {
+export class PauseResponseError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
     super(`${code}: ${message}`);
@@ -58,6 +58,7 @@ export class TerminalConfirmations {
   private reading = false;
   private revision = 0;
   private completed = false;
+  private readonly exit = new AbortController();
   private cancelTask: Promise<void> | undefined;
   private readonly skippedIssues = new Set<number>();
 
@@ -82,6 +83,28 @@ export class TerminalConfirmations {
     this.runId = runId;
     this.cancelRun = cancelRun;
     this.onOpened = onOpened;
+  }
+
+  get exitSignal(): AbortSignal {
+    return this.exit.signal;
+  }
+
+  get cancellationRequested(): boolean {
+    return (
+      this.cancelTask !== undefined ||
+      this.signal.reason instanceof OperatorCancelled
+    );
+  }
+
+  get cancelling(): boolean {
+    return this.signal.aborted || this.cancelTask !== undefined;
+  }
+
+  end(): Promise<void> {
+    if (!this.completed && !this.cancelling) this.cancel();
+    // Do not interrupt the exit wait until the write is acknowledged.
+    setImmediate(() => this.exit.abort());
+    return Promise.resolve();
   }
 
   // Evidence spanning an asynchronous admission must be refreshed if a Pause opened.
@@ -179,19 +202,7 @@ export class TerminalConfirmations {
       continue: "c",
     }[action];
     if (action === "cancel") {
-      const invalidated = this.pending.filter((other) => other !== entry);
-      // Cancellation is accepted now; stop admitting work before executing it.
-      this.cancelTask = new Promise<void>((resolve) => {
-        setImmediate(() => {
-          this.cancelRun?.();
-          for (const other of invalidated)
-            other.reject(new OperatorCancelled("operator cancelled"));
-          entry.resolve(line);
-          resolve();
-        });
-      });
-      for (const other of [...this.pending]) this.remove(other, false);
-      this.operator.confirmationStatus?.(this.status);
+      this.cancel(entry);
     } else {
       if (action === "skip" && scope?.kind === "issue") {
         this.skippedIssues.add(scope.issue.issueNumber);
@@ -203,6 +214,22 @@ export class TerminalConfirmations {
       setImmediate(() => entry.resolve(line));
     }
     return Promise.resolve();
+  }
+
+  private cancel(accepted?: PendingConfirmation): void {
+    const invalidated = this.pending.filter((other) => other !== accepted);
+    // Cancellation is accepted now; stop admitting work before executing it.
+    this.cancelTask = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        this.cancelRun?.();
+        for (const other of invalidated)
+          other.reject(new OperatorCancelled("operator cancelled"));
+        accepted?.resolve("q");
+        resolve();
+      });
+    });
+    for (const other of [...this.pending]) this.remove(other, false);
+    this.operator.confirmationStatus?.(this.status);
   }
 
   async advance<T>(
@@ -241,7 +268,11 @@ export class TerminalConfirmations {
     }
   }
 
-  finish(): void {
+  finish(cancelled = false): void {
+    if (cancelled) {
+      if (!this.cancelling) this.cancel();
+      return;
+    }
     this.completed = true;
     for (const entry of [...this.pending]) {
       this.remove(entry);

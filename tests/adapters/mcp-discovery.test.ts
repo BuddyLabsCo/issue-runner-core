@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createProject, validConfig } from "../support/cli-project.ts";
-import type { LiveRun, RunStatus } from "../../src/adapter.ts";
+import type { ErrorDetail, LiveRun, RunStatus } from "../../src/adapter.ts";
 
 const platform = fileURLToPath(
   new URL("../fixtures/mcp-platform.ts", import.meta.url),
@@ -105,7 +105,7 @@ await test(
     });
     assert.deepEqual(
       (await client.listTools()).tools.map((tool) => tool.name),
-      ["listRuns", "getRunStatus"],
+      ["listRuns", "getRunStatus", "respondToPause", "endRun"],
     );
     const publicResults: string[] = [];
     const list = async () => {
@@ -279,6 +279,33 @@ await test(
       ).status,
       404,
     );
+    assert.equal(
+      (await fetch(`${endpoint}/end`, { method: "POST" })).status,
+      401,
+    );
+    assert.equal(
+      (
+        await fetch(`${endpoint}/end`, {
+          method: "POST",
+          headers: { ...headers, "x-runner-version": "999" },
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await fetch(
+          `http://127.0.0.1:${record.port}/runs/${second.run.runId}/end`,
+          {
+            method: "POST",
+            headers,
+          },
+        )
+      ).status,
+      404,
+    );
+    assert.deepEqual(await status(first.run.runId), initializing);
+    assert.deepEqual(await status(second.run.runId), local);
     const authorized = await fetch(endpoint, { headers });
     assert.equal(authorized.status, 200);
     publicResults.push(await authorized.text());
@@ -297,7 +324,40 @@ await test(
     // Resume the audit-creation Pause to produce actual workflow audit evidence for Run A.
     assert.match(launches[0]!.output(), /Audit write failed/u);
     await unlink(join(a.directory, "logs"));
-    launches[0]!.child.stdin.write("\n");
+    const respond = (runId: string, pauseId: string, action: string) =>
+      client.callTool({
+        name: "respondToPause",
+        arguments: { runId, pauseId, action },
+      });
+    const pauseId = initializing.pauses[0].pauseId;
+    for (const [id, pause, action, code] of [
+      [randomUUID(), pauseId, "retry", "RUN_NOT_FOUND"],
+      [second.run.runId, pauseId, "retry", "PAUSE_NOT_FOUND"],
+      [first.run.runId, pauseId, "skip", "ACTION_NOT_ALLOWED"],
+    ] as const) {
+      const rejected = await respond(id, pause, action);
+      assert.equal(rejected.isError, true);
+      assert.equal(
+        (rejected.structuredContent as ErrorDetail | undefined)?.code,
+        code,
+      );
+      assert.equal(
+        typeof (rejected.structuredContent as ErrorDetail | undefined)?.message,
+        "string",
+      );
+      publicResults.push(JSON.stringify(rejected));
+    }
+    assert.deepEqual(await status(first.run.runId), initializing);
+    assert.deepEqual(await status(second.run.runId), local);
+    const accepted = await respond(first.run.runId, pauseId, "retry");
+    assert.deepEqual(accepted.content, []);
+    assert.equal(accepted.structuredContent, undefined);
+    const duplicate = await respond(first.run.runId, pauseId, "retry");
+    assert.equal(duplicate.isError, true);
+    assert.equal(
+      (duplicate.structuredContent as ErrorDetail | undefined)?.code,
+      "PAUSE_NOT_FOUND",
+    );
     for (
       let i = 0;
       i < 100 && !launches[0]!.output().includes("Branch unavailable");
@@ -310,8 +370,29 @@ await test(
     );
     assert.equal(resumed?.run.runId, first.run.runId);
     assert.equal(resumed?.state, "paused");
-    launches[0]!.child.stdin.end("q\n");
-    assert.equal(await launches[0]!.exited, 1);
+    const branchPause = (await status(first.run.runId)).pauses[0]!;
+    await writeFile(join(a.root, "release-branch"), "");
+    assert.deepEqual(
+      (await respond(first.run.runId, branchPause.pauseId, "retry")).content,
+      [],
+    );
+    let completed = await status(first.run.runId);
+    for (let i = 0; i < 100 && completed.state !== "completed"; i++) {
+      await delay(50);
+      completed = await status(first.run.runId);
+    }
+    assert.equal(completed.state, "completed");
+    assert.equal(completed.outcome, "succeeded");
+    assert.equal(completed.run.targetBranch, "resolved-branch");
+    assert.deepEqual(await status(second.run.runId), local);
+    const end = await client.callTool({
+      name: "endRun",
+      arguments: { runId: first.run.runId },
+    });
+    assert.deepEqual(end.content, []);
+    assert.equal(end.structuredContent, undefined);
+    assert.equal(await launches[0]!.exited, 0);
+    assert.ok(!(await readdir(registry)).includes(first.run.runId));
     // Simulate an unclean exit leaving an otherwise well-formed stale record.
     await mkdir(join(registry, first.run.runId), { mode: 0o700 });
     await writeFile(path, JSON.stringify(record), { mode: 0o600 });
@@ -320,7 +401,21 @@ await test(
       remaining.map(({ run }) => run.runId),
       [second.run.runId],
     );
-    launches[1]!.child.stdin.end("q\n");
+    const missing = await client.callTool({
+      name: "endRun",
+      arguments: { runId: first.run.runId },
+    });
+    assert.equal(missing.isError, true);
+    assert.equal(
+      (missing.structuredContent as ErrorDetail | undefined)?.code,
+      "RUN_NOT_FOUND",
+    );
+    assert.deepEqual(await status(second.run.runId), local);
+    const secondEnd = await client.callTool({
+      name: "endRun",
+      arguments: { runId: second.run.runId },
+    });
+    assert.deepEqual(secondEnd.content, []);
     assert.equal(await launches[1]!.exited, 1);
     assert.deepEqual(await list(), []);
     await client.close();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, readFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,18 +10,32 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createProject, validConfig } from "../support/cli-project.ts";
 import { implementationProgress } from "../support/implementation-run.ts";
-import type { LiveRun, RunStatus } from "../../src/adapter.ts";
+import type { ErrorDetail, LiveRun, RunStatus } from "../../src/adapter.ts";
 
 const platform = fileURLToPath(
   new URL("../fixtures/mcp-platform.ts", import.meta.url),
 );
 
-for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
+for (const scenario of [
+  "success",
+  "failed",
+  "manual",
+  "cancelled",
+  "race",
+  "interrupted",
+  "final-audit",
+] as const) {
   await test(
     scenario === "cancelled"
       ? "MCP observes FIFO Pauses and cancellation through disposal"
-      : `MCP retains the ${scenario} Run snapshot until a key exits`,
-    { timeout: 30000 },
+      : scenario === "race"
+        ? "MCP and CLI race conflicting legal decisions on the active Pause"
+        : scenario === "interrupted"
+          ? "MCP end retains verified deliveries and unfinished resources"
+          : scenario === "final-audit"
+            ? "MCP end during the final audit cancels the unfinished Run"
+            : `MCP retains the ${scenario} Run snapshot until exit`,
+    { timeout: 90000 },
     async (t) => {
       const client = new Client({ name: "status-test", version: "1" });
       let stopRun = () => Promise.resolve();
@@ -35,7 +49,7 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
       });
       const { root, directory } = await createProject(t, {
         ...validConfig,
-        maxBatchSize: scenario === "cancelled" ? 2 : 1,
+        maxBatchSize: ["cancelled", "race"].includes(scenario) ? 2 : 1,
         operationRetry: 0,
         targetBranch: "main",
         workflow: { review: false },
@@ -110,7 +124,16 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
         return response.structuredContent as RunStatus;
       };
       const release = (name: string) => writeFile(join(root, name), "");
-      if (scenario === "cancelled") {
+      const end = () =>
+        client.callTool({ name: "endRun", arguments: { runId } });
+      const respond = (pauseId: string, action: string) =>
+        client.callTool({
+          name: "respondToPause",
+          arguments: { runId, pauseId, action },
+        });
+      const errorCode = (result: Awaited<ReturnType<typeof respond>>) =>
+        (result.structuredContent as ErrorDetail | undefined)?.code;
+      if (scenario === "cancelled" || scenario === "race") {
         const local = await until(async () => {
           const status = await read();
           return status?.pauses.length === 1 ? status : undefined;
@@ -122,16 +145,95 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
           const status = await read();
           return status?.pauses.length === 2 ? status : undefined;
         });
-        assert.equal(queued.state, "paused");
+        assert.equal(
+          queued.state,
+          scenario === "cancelled" ? "paused" : "running",
+        );
         assert.deepEqual(
           queued.pauses.map(({ scope, state }) => [scope.kind, state]),
           [
             ["issue", "active"],
-            ["run", "queued"],
+            [scenario === "cancelled" ? "run" : "issue", "queued"],
           ],
         );
         assert.equal(queued.pauses[0]?.pauseId, local.pauses[0]?.pauseId);
-        child.stdin.write("q\n");
+        const [active, waiting] = queued.pauses;
+        assert.deepEqual(
+          (await respond(waiting!.pauseId, "retry")).content,
+          [],
+        );
+        const retried = await until(async () => {
+          const status = await read();
+          return status?.pauses.length === 2 &&
+            status.pauses[1]?.pauseId !== waiting!.pauseId
+            ? status
+            : undefined;
+        });
+        assert.equal(retried.pauses[0]?.pauseId, active.pauseId);
+        const count = (operation: string) => output.split(operation).length - 1;
+        const queuedAttempt =
+          scenario === "cancelled"
+            ? "Fetch attempt"
+            : "Issue 52 inspection attempt";
+        assert.equal(count(queuedAttempt), 2);
+        assert.equal(count("Issue 51 inspection attempt"), 1);
+        assert.ok(active.allowedActions.includes("retry"));
+        assert.ok(active.allowedActions.includes("skip"));
+        assert.ok(retried.pauses[1]!.allowedActions.includes("retry"));
+        child.stdin.write(scenario === "race" ? "s\n" : "\n");
+        await until(async () =>
+          output.includes("Old CLI answer captured") ? read() : undefined,
+        );
+
+        const competing = respond(
+          active.pauseId,
+          scenario === "race" ? "retry" : "skip",
+        );
+        // One scenario forces late delivery; the other releases CLI and MCP concurrently.
+        if (scenario === "race") await release("release-cli-answer");
+        const result = await competing;
+        if (scenario === "cancelled") assert.equal(result.isError, undefined);
+        if (result.isError) assert.equal(errorCode(result), "PAUSE_NOT_FOUND");
+        else assert.deepEqual(result.content, []);
+        const retryWon = scenario === "race" && !result.isError;
+        const promoted = await until(async () => {
+          const status = await read();
+          if (
+            !status ||
+            !output.includes("Promoted CLI prompt opened") ||
+            status.pauses[0]?.pauseId !== retried.pauses[1]!.pauseId
+          )
+            return;
+          const first = status.issues.find(
+            ({ issue }) => issue.issueNumber === 51,
+          );
+          const renewed = status.pauses[1];
+          if (retryWon)
+            return status.pauses.length === 2 &&
+              renewed?.pauseId !== active.pauseId &&
+              renewed?.scope.kind === "issue" &&
+              renewed.scope.issue.issueNumber === 51 &&
+              count("Issue 51 inspection attempt") === 2
+              ? status
+              : undefined;
+          return status.pauses.length === 1 &&
+            first?.outcome === "incomplete" &&
+            first.detail?.includes("skipped")
+            ? status
+            : undefined;
+        });
+        if (scenario === "cancelled") await release("release-cli-answer");
+        await until(async () =>
+          output.includes("Old CLI answer released") ? read() : undefined,
+        );
+        const late = await respond(active.pauseId, "retry");
+        assert.equal(errorCode(late), "PAUSE_NOT_FOUND");
+        assert.deepEqual(await read(), promoted);
+        assert.equal(count("Issue 51 inspection attempt"), retryWon ? 2 : 1);
+        assert.equal(count(queuedAttempt), 2);
+        const accepted = await end();
+        assert.deepEqual(accepted.content, []);
+        assert.equal(accepted.structuredContent, undefined);
         const cancelling = await until(async () => {
           const status = await read();
           return status?.state === "cancelling" &&
@@ -140,6 +242,10 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
             : undefined;
         });
         assert.deepEqual(cancelling.pauses, []);
+        const rejected = await respond(queued.pauses[0].pauseId, "retry");
+        assert.equal(rejected.isError, true);
+        assert.equal(errorCode(rejected), "RUN_CANCELLING");
+        assert.deepEqual((await end()).content, []);
         assert.doesNotMatch(output, /Press any key to exit/u);
         await release("release-disposal");
         assert.equal(await exited, 1);
@@ -199,8 +305,75 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
             phase: "pending",
           },
         );
-      } else assert.equal(active.issues.length, 1);
+      } else
+        assert.equal(active.issues.length, scenario === "interrupted" ? 2 : 1);
       await release("release-agent-51");
+      if (scenario === "final-audit") {
+        const appending = await until(async () =>
+          output.includes("Final audit append started") ? read() : undefined,
+        );
+        assert.equal(appending.state, "running");
+        const delivered = appending.issues[0]!;
+        assert.equal(delivered.outcome, "completed");
+        assert.ok(delivered.pullRequest);
+        const accepted = await end();
+        assert.deepEqual(accepted.content, []);
+        assert.equal(accepted.isError, undefined);
+        const cancelling = await read();
+        assert.equal(cancelling?.state, "cancelling");
+        await release("release-final-audit");
+        const disposing = await until(async () =>
+          output.includes("Adapter disposal started") ? read() : undefined,
+        );
+        assert.equal(disposing.state, "cancelling");
+        assert.deepEqual(disposing.issues[0], delivered);
+        assert.match(output, /Run cancelled\./u);
+        assert.doesNotMatch(output, /Press any key to exit/u);
+        const records = (await readFile(appending.logPath!, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { phase: string; result: string });
+        assert.equal(records.at(-1)?.phase, "complete");
+        assert.equal(records.at(-1)?.result, "cancelled");
+        await release("release-disposal");
+        assert.equal(await exited, 1);
+        assert.equal(output.match(/Adapter disposal complete/gu)?.length, 1);
+        return;
+      }
+      if (scenario === "interrupted") {
+        const second = await activeIssue(52);
+        const delivered = second.issues.find(
+          ({ issue }) => issue.issueNumber === 51,
+        )!;
+        assert.equal(delivered.outcome, "completed");
+        assert.ok(delivered.pullRequest);
+        const unfinished = second.issues.find(
+          ({ issue }) => issue.issueNumber === 52,
+        )!;
+        const accepted = await end();
+        assert.deepEqual(accepted.content, []);
+        const cancelling = await until(async () => {
+          const status = await read();
+          return status?.state === "cancelling" &&
+            output.includes("Adapter disposal started")
+            ? status
+            : undefined;
+        });
+        assert.deepEqual(
+          cancelling.issues.find(({ issue }) => issue.issueNumber === 51),
+          delivered,
+        );
+        const retained = await implementationProgress(directory, 52);
+        assert.equal(retained.execution_id, unfinished.issue.executionId);
+        await access(retained.worktree);
+        assert.doesNotMatch(output, /Session cleanup complete 52/u);
+        assert.doesNotMatch(output, /Press any key to exit/u);
+        await release("release-disposal");
+        assert.equal(await exited, 1);
+        assert.equal(output.match(/Adapter disposal complete/gu)?.length, 1);
+        await access(retained.worktree);
+        return;
+      }
       if (scenario === "success") {
         await activeIssue(52);
         await release("release-agent-52");
@@ -305,7 +478,15 @@ for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
       assert.deepEqual(await read(), final);
       assert.doesNotMatch(output, /Adapter disposal started/u);
       assert.equal(child.exitCode, null);
-      child.stdin.write("x");
+      const rejected = await respond("old-pause", "retry");
+      assert.equal(rejected.isError, true);
+      assert.equal(errorCode(rejected), "RUN_COMPLETED");
+      if (scenario === "manual") child.stdin.write("x");
+      else {
+        const accepted = await end();
+        assert.deepEqual(accepted.content, []);
+        assert.equal(accepted.structuredContent, undefined);
+      }
       assert.equal(await exited, scenario === "success" ? 0 : 1);
       assert.equal(output.match(/Adapter disposal complete/gu)?.length, 1);
       assert.equal(

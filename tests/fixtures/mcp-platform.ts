@@ -7,6 +7,8 @@ import {
   parentDependencies,
   parentDeliveryDependencies,
 } from "../support/parent-run.ts";
+import { TerminalOperator } from "../../src/adapters/terminal.ts";
+import { AuditLog } from "../../src/audit.ts";
 import { RunFault } from "../../src/run/operations.ts";
 import { runCli } from "../../src/cli-entry.ts";
 import { launchCli } from "../../src/cli.ts";
@@ -29,7 +31,7 @@ if (args[0] === "mcp") {
   const children =
     scenario === "success"
       ? [child(51), child(52, { state: "closed", stateReason: "completed" })]
-      : scenario === "cancelled"
+      : ["cancelled", "interrupted", "race"].includes(scenario)
         ? [child(51), child(52)]
         : [child(51)];
   const { dependencies } = parentDeliveryDependencies(
@@ -39,6 +41,34 @@ if (args[0] === "mcp") {
   const gate = async (name: string) => {
     while (!existsSync(join(process.cwd(), name))) await delay(20);
   };
+  if (["cancelled", "race"].includes(scenario)) {
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoke the original with its instance.
+    const pause = TerminalOperator.prototype.pause;
+    let first = true;
+    TerminalOperator.prototype.pause = async function (...args) {
+      const capture = first;
+      first = false;
+      if (!capture) console.log("Promoted CLI prompt opened");
+      const answer = await pause.call(this, ...args);
+      if (capture) {
+        console.log("Old CLI answer captured");
+        await gate("release-cli-answer");
+        console.log("Old CLI answer released");
+      }
+      return answer;
+    };
+  }
+  if (scenario === "final-audit") {
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoke the original with its instance.
+    const append = AuditLog.prototype.append;
+    AuditLog.prototype.append = async function (event) {
+      if (event.phase === "complete" && event.result === "succeeded") {
+        console.log("Final audit append started");
+        await gate("release-final-audit");
+      }
+      await append.call(this, event);
+    };
+  }
   const start = dependencies.tracker.readIssueStart.bind(dependencies.tracker);
   let discovered = false;
   dependencies.tracker.readIssueStart = async (...args) => {
@@ -49,9 +79,11 @@ if (args[0] === "mcp") {
       children[1]!.stateReason = null;
       children.push(child(53));
     }
-    if (scenario === "cancelled") {
-      if (args[1] === 51) throw new Error("Issue inspection unavailable");
+    if (["cancelled", "race"].includes(scenario)) {
       if (args[1] === 52) await gate("release-fetch");
+      console.log(`Issue ${args[1]} inspection attempt`);
+      if (args[1] === 51 || scenario === "race")
+        throw new Error("Issue inspection unavailable");
     }
     return start(...args);
   };
@@ -61,6 +93,7 @@ if (args[0] === "mcp") {
     };
   } else if (scenario === "cancelled") {
     dependencies.gitWorkspace.fetchTargetBranch = async () => {
+      console.log("Fetch attempt");
       throw new Error("shared branch unavailable");
     };
   }
@@ -77,8 +110,13 @@ if (args[0] === "mcp") {
     dependencies.terminalPlugin,
   );
   dependencies.terminalPlugin.onInput = async (tab, message) => {
-    if (message.startsWith("Implementation assignment"))
+    if (message.startsWith("Implementation assignment")) {
+      if (scenario === "interrupted" && tabs.get(tab) === 52)
+        return new Promise<void>(() => {
+          // Simulate an unfinished Agent submission without keeping the process alive.
+        });
       await gate(`release-agent-${tabs.get(tab)}`);
+    }
     await send(tab, message);
   };
   const close = dependencies.terminalPlugin.closeTab.bind(
@@ -105,7 +143,10 @@ if (args[0] === "mcp") {
       ...adapter,
       async dispose() {
         console.log("Adapter disposal started");
-        if (scenario === "cancelled") await gate("release-disposal");
+        if (
+          ["cancelled", "interrupted", "final-audit", "race"].includes(scenario)
+        )
+          await gate("release-disposal");
         await adapter.dispose();
         console.log("Adapter disposal complete");
       },
@@ -119,11 +160,17 @@ if (args[0] === "mcp") {
     tracker: {
       ...fixture.tracker,
       getTicket: () => Promise.reject(new Error("Issue unavailable")),
+      async getParent(_repository, number) {
+        return { number, state: "closed", stateReason: "completed" };
+      },
     },
     codeHost: {
       ...fixture.codeHost,
-      resolveTargetBranch: () =>
-        Promise.reject(new Error("Branch unavailable")),
+      async resolveTargetBranch() {
+        if (!existsSync(join(process.cwd(), "release-branch")))
+          throw new Error("Branch unavailable");
+        return "resolved-branch";
+      },
     },
   });
 }
