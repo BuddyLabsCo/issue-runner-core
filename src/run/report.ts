@@ -2,7 +2,14 @@ import { existsSync } from "node:fs";
 import { executionCheckpointPath } from "../recovery.ts";
 import type { RunSetup, RunSummary } from "./run.ts";
 import type { runStandalone } from "./standalone.ts";
-import { OperatorCancelled, TicketSkipped } from "./operations.ts";
+import {
+  OperatorCancelled,
+  TicketSkipped,
+  supervisedAuditWrite,
+} from "./operations.ts";
+import type { AuditLog } from "../audit.ts";
+import type { TerminalConfirmations } from "./confirmations.ts";
+import type { Clock, OperatorIO } from "./contracts.ts";
 
 export interface TicketReport {
   ticket: number;
@@ -240,6 +247,58 @@ function table(tickets: TicketReport[]): string[] {
     render(widths.map((width) => "-".repeat(width))),
     ...rows.map((row) => render(row.cells, row.pullRequestTarget)),
   ];
+}
+
+export async function recordRunCompletion(
+  summary: RunSummary,
+  {
+    audit,
+    clock,
+    control,
+    operator,
+    signal,
+    externalSignal,
+  }: {
+    audit: AuditLog;
+    clock: Pick<Clock, "now">;
+    control: TerminalConfirmations;
+    operator: OperatorIO;
+    signal: AbortSignal;
+    externalSignal: AbortSignal | undefined;
+  },
+): Promise<void> {
+  const writeFinal = () =>
+    audit.append({
+      timestamp: clock.now().toISOString(),
+      runId: control.runId,
+      project: summary.project,
+      parentTicket: summary.parentTicket,
+      phase: "complete",
+      operation: "run",
+      target: summary.targetBranch,
+      attempt: 1,
+      result: summary.outcome,
+      error: null,
+    });
+  const bestEffort = () =>
+    writeFinal().catch((error: unknown) =>
+      operator.write(`Final audit write failed: ${String(error)}`),
+    );
+  const writeAllowed = !externalSignal?.aborted;
+  if (!signal.aborted) await supervisedAuditWrite(writeFinal, operator, signal);
+  // Cancellation or a shared fault has invalidated all further Pauses.
+  else if (writeAllowed) await bestEffort();
+
+  if (
+    summary.outcome !== "cancelled" &&
+    (control.cancellationRequested || externalSignal?.aborted)
+  ) {
+    summary.outcome = "cancelled";
+    summary.failure = "operator cancelled";
+    // A successful append may already have recorded the earlier delivery outcome.
+    if (writeAllowed) await bestEffort();
+  }
+  control.finish(summary.outcome === "cancelled" || externalSignal?.aborted);
 }
 
 export function renderRunReport(summary: RunSummary): string {

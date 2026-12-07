@@ -32,7 +32,7 @@ import {
 } from "./run/run.ts";
 import { RunProgress } from "./run/status.ts";
 import { TerminalConfirmations } from "./run/confirmations.ts";
-import { renderRunReport } from "./run/report.ts";
+import { recordRunCompletion, renderRunReport } from "./run/report.ts";
 import {
   OperatorCancelled,
   serializeOperator,
@@ -445,27 +445,14 @@ export async function executeRun(
     );
     summary = runSummary;
     targetBranch = runSummary.targetBranch;
-    const writeFinal = () =>
-      audit.append({
-        timestamp: clock.now().toISOString(),
-        runId: liveRunId,
-        project,
-        parentTicket: runSummary.parentTicket,
-        phase: "complete",
-        operation: "run",
-        target: runSummary.targetBranch,
-        attempt: 1,
-        result: runSummary.outcome,
-        error: null,
-      });
-    if (!signal.aborted)
-      await supervisedAuditWrite(writeFinal, operator, signal);
-    else if (!dependencies.signal?.aborted) {
-      // Cancellation or a shared fault has invalidated all further Pauses.
-      await writeFinal().catch((error: unknown) =>
-        operator.write(`Final audit write failed: ${String(error)}`),
-      );
-    }
+    await recordRunCompletion(runSummary, {
+      audit,
+      clock,
+      control,
+      operator,
+      signal,
+      externalSignal: dependencies.signal,
+    });
     dependencies.operator.write(renderRunReport(runSummary));
     return {
       exitCode: ["succeeded", "no_work"].includes(runSummary.outcome) ? 0 : 1,

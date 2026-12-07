@@ -86,6 +86,13 @@ export class TerminalConfirmations {
     return this.exit.signal;
   }
 
+  get cancellationRequested(): boolean {
+    return (
+      this.cancelTask !== undefined ||
+      this.signal.reason instanceof OperatorCancelled
+    );
+  }
+
   get cancelling(): boolean {
     return this.signal.aborted || this.cancelTask !== undefined;
   }

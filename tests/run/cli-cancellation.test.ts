@@ -1,7 +1,10 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
+import { AuditLog } from "../../src/audit.ts";
+import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
+import { integrationRun } from "../support/integration-run.ts";
 import { validConfig } from "../support/cli-project.ts";
 import {
   deferred,
@@ -329,4 +332,39 @@ await test("cancellation after accepted implementation retains completion for a 
   assert.equal(fixture.state.submissions.length, before);
   assert.equal((await fixture.snapshot()).execution_id, saved.execution_id);
   assert.deepEqual((await fixture.snapshot()).result, saved.result);
+});
+
+await test("an accepted end before its deferred abort cancels a successfully appended final audit", async (t) => {
+  const fixture = await integrationRun(t);
+  let control!: TerminalConfirmations;
+  Object.assign(fixture.dependencies, {
+    onPauseControl(value: TerminalConfirmations) {
+      control = value;
+    },
+  });
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoke the original with its instance.
+  const append = AuditLog.prototype.append;
+  t.mock.method(
+    AuditLog.prototype,
+    "append",
+    async function (this: AuditLog, event: Parameters<AuditLog["append"]>[0]) {
+      await append.call(this, event);
+      if (event.phase === "complete" && event.result === "succeeded") {
+        await control.end();
+        assert.equal(control.exitSignal.aborted, false);
+      }
+    },
+  );
+  const result = await fixture.run();
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.summary.outcome, "cancelled");
+  assert.equal(result.summary.tickets?.[0]?.status, "completed");
+  assert.equal(fixture.integrationState.requests.length, 1);
+  assert.equal(fixture.integrationState.closures, 1);
+  const records = (await readFile(result.logPath!, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { phase: string; result: string });
+  assert.equal(records.at(-1)?.phase, "complete");
+  assert.equal(records.at(-1)?.result, "cancelled");
 });
