@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs, { readFile, unlink } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { AuditLog } from "../../src/audit.ts";
 import type {
@@ -188,7 +189,8 @@ for (const publication of ["valid", "invalid"] as const) {
         async (...args: Parameters<typeof fs.rename>) => {
           await rename(...args);
           if (
-            !String(args[1]).includes("/recovery/") ||
+            path.dirname(String(args[1])) !==
+              path.join(fixture.directory, "recovery") ||
             !String(args[1]).endsWith(".json")
           )
             return;
@@ -312,7 +314,8 @@ for (const manual of [false, true]) {
           await rename(...args);
           if (
             interrupted ||
-            !String(args[1]).includes("/recovery/") ||
+            path.dirname(String(args[1])) !==
+              path.join(fixture.directory, "recovery") ||
             !String(args[1]).endsWith(".json")
           )
             return;
