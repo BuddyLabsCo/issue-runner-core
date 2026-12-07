@@ -5,7 +5,11 @@ import fs, { readFile, unlink } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import { AuditLog } from "../../src/audit.ts";
-import type { AgentMessage, PlatformAdapter } from "../../src/adapter.ts";
+import type {
+  AgentEvent,
+  AgentMessage,
+  PlatformAdapter,
+} from "../../src/adapter.ts";
 import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
 import type { ImplementationProgress } from "../../src/recovery.ts";
 import {
@@ -123,6 +127,125 @@ for (const publication of ["valid", "changed-invalid", "missing"] as const) {
         fixture.controller.abort();
         await running;
       }
+    },
+  );
+}
+
+for (const publication of ["valid", "invalid"] as const) {
+  await test(
+    `recovery reconciles ${publication} evidence published after the charged checkpoint`,
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await implementationRun(t);
+      const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
+        fixture.dependencies.adapter,
+      );
+      const messages: AgentMessage[] = [];
+      let callback!: (event: AgentEvent) => void;
+      fixture.state.onTask = async () => {
+        fixture.state.evidence.commits = committed().commits;
+      };
+      const accepted = {
+        ...committed(),
+        summary: "Evidence published after recovery intent",
+      };
+      fixture.state.onCorrection = async (file) => {
+        const saved = await fixture.snapshot();
+        assert.equal(saved.budget!.recovery, 0);
+        assert.equal(saved.budget!.correction, 1);
+        assert.match(
+          saved.uncertainSubmission!.text,
+          /Invalid implementation outcome/u,
+        );
+        await publish(file, accepted);
+      };
+      fixture.dependencies.adapter.createPlatformAdapter = async (...args) => {
+        const base = await factory(...args);
+        return {
+          ...base,
+          async subscribeSessionEvents(_handle, onEvent) {
+            callback = onEvent;
+            return async () => {
+              /* No external resources. */
+            };
+          },
+          async sendMessage(handle, message) {
+            if (message.text.startsWith("Session Probe"))
+              return base.sendMessage(handle, message);
+            messages.push(message);
+            assert.doesNotMatch(message.text, /^Continue unfinished work/u);
+            await base.sendMessage(handle, message);
+            if (messages.length === 1) callback({ type: "input_ready" });
+          },
+        } satisfies PlatformAdapter;
+      };
+      const rename = fs.rename.bind(fs);
+      let published = false;
+      let refunded = false;
+      t.mock.method(
+        fs,
+        "rename",
+        async (...args: Parameters<typeof fs.rename>) => {
+          await rename(...args);
+          if (
+            !String(args[1]).includes("/recovery/") ||
+            !String(args[1]).endsWith(".json")
+          )
+            return;
+          const saved = JSON.parse(
+            await readFile(args[1], "utf8"),
+          ) as ImplementationProgress;
+          if (!published && saved.budget?.recovery === 1) {
+            assert.match(
+              saved.uncertainSubmission!.text,
+              /^Continue unfinished work/u,
+            );
+            assert.equal(
+              saved.uncertainSubmission!.handoffPath,
+              saved.invocation!.path,
+            );
+            assert.equal(messages.length, 1);
+            published = true;
+            await publish(
+              saved.invocation!.path,
+              publication === "valid"
+                ? accepted
+                : { ...accepted, outcome: "invalid" },
+            );
+          } else if (
+            published &&
+            saved.budget?.recovery === 0 &&
+            !saved.uncertainSubmission &&
+            !saved.result
+          ) {
+            refunded = true;
+          }
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+      fixture.dependencies.operator.pause = async (message) =>
+        assert.fail(message);
+      const result = await fixture.run();
+      assert.match(result.summary.tickets![0]!.detail, /CI-ready/u);
+      assert.ok(published);
+      assert.ok(
+        refunded,
+        "the skipped intent and refund must be durably reconciled before accepting or correcting",
+      );
+      const saved = await fixture.snapshot();
+      assert.deepEqual(saved.result, accepted);
+      assert.equal(saved.budget!.recovery, 0);
+      assert.equal(saved.budget!.correction, publication === "valid" ? 0 : 1);
+      assert.equal(saved.uncertainSubmission, undefined);
+      assert.equal(messages.length, publication === "valid" ? 1 : 2);
+      assert.equal(
+        saved.invocation!.path === promptAssignment(messages[0]!.text).path,
+        publication === "valid",
+      );
     },
   );
 }

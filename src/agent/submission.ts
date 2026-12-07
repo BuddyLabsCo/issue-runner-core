@@ -33,6 +33,10 @@ export function assignmentSubmission(input: {
   const send = async (
     message: AssignmentSubmission | (() => AssignmentSubmission),
     shouldSend?: () => Promise<boolean>,
+    afterPersist?: {
+      shouldDeliver: () => Promise<boolean>;
+      refund: () => void;
+    },
   ) => {
     conversation.check();
     let uncertain = false;
@@ -55,12 +59,14 @@ export function assignmentSubmission(input: {
           return attempt;
         };
         try {
-          await conversation.submit(
+          const sent = await conversation.submit(
             typeof message === "function"
               ? () => record(message())
               : await record(message),
             shouldSend,
+            afterPersist?.shouldDeliver,
           );
+          if (recorded && !sent) afterPersist?.refund();
         } catch (error) {
           if (!recorded || !attempt) throw error;
           attempt.error = sanitizePauseText(String(error));
@@ -188,15 +194,26 @@ export function assignmentSubmission(input: {
       }
       if (!(await input.prepareRetry())) return false;
       let charged = false;
-      await send(() => {
-        // Admission has reconciled the old path; publish the transition and intent together.
-        if (exhausted) budget[kind] = 0;
-        delete budget.exhausted;
-        budget[kind]++;
-        charged = true;
-        if (kind === "correction") conversation.settleAssignment();
-        return options.message(reason);
-      }, required);
+      await send(
+        () => {
+          // Admission has reconciled the old path; publish the transition and intent together.
+          if (exhausted) budget[kind] = 0;
+          delete budget.exhausted;
+          budget[kind]++;
+          charged = true;
+          if (kind === "correction") conversation.settleAssignment();
+          return options.message(reason);
+        },
+        required,
+        kind === "recovery"
+          ? {
+              shouldDeliver: required,
+              refund: () => {
+                budget.recovery--;
+              },
+            }
+          : undefined,
+      );
       if (!charged) await reset();
       await resolve();
       return true;

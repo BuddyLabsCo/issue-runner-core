@@ -4,7 +4,11 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { NativeConversation } from "../agent/conversation.ts";
 import { probeSession } from "../agent/probe.ts";
-import { OperatorCancelled, supervisedAuditWrite } from "./operations.ts";
+import {
+  boundedOperation,
+  OperatorCancelled,
+  supervisedAuditWrite,
+} from "./operations.ts";
 import {
   isNativeSessionReference,
   nativeSession,
@@ -165,51 +169,60 @@ export async function reopenPrimaryTab(
       while (identity === undefined) {
         const directory = path.join(loaded.directory, "handoffs");
         await mkdir(directory, { recursive: true });
-        await probeSession({
-          conversation,
-          operator: context.operator,
-          persist,
-          ...(context.signal ? { decisionSignal: context.signal } : {}),
-          issue: input.number,
-          limits: loaded.config,
-          ...(restoring ? { restored: restoring } : {}),
-          scope: (assignmentId) => ({
-            kind: "issue",
-            issue: {
-              issueNumber: input.number,
-              executionId: progress.execution_id,
-              worktree: progress.worktree,
-              stage: role,
-              nativeSessionReference: saved.sessionid,
-              assignmentId,
+        const probe = () =>
+          probeSession({
+            conversation,
+            operator: context.operator,
+            persist,
+            ...(context.signal ? { decisionSignal: context.signal } : {}),
+            issue: input.number,
+            limits: loaded.config,
+            ...(restoring ? { restored: restoring } : {}),
+            scope: (assignmentId) => ({
+              kind: "issue",
+              issue: {
+                issueNumber: input.number,
+                executionId: progress.execution_id,
+                worktree: progress.worktree,
+                stage: role,
+                nativeSessionReference: saved.sessionid,
+                assignmentId,
+              },
+            }),
+            validateIdentity: verify,
+            prepareRetry: async () => {
+              await open();
+              return true;
             },
-          }),
-          validateIdentity: verify,
-          prepareRetry: async () => {
-            await open();
-            return true;
-          },
-          next: (assignmentId, previous) => {
-            const file = path.join(
-              directory,
-              `${input.number}-manual-probe-${randomUUID()}.json`,
-            );
-            progress.manualProbe = Object.assign(previous ?? {}, {
-              path: file,
-              assignmentId,
-            });
-            context.retained?.set(file, undefined);
-            return progress.manualProbe;
-          },
-          allocated: (file) => audit("started", null, file),
-          submit: (action) => action(),
-          waitForHandoffPoll: () =>
-            conversation.waitForHandoffPoll(context.clock),
-          rejected: (file, reason) =>
-            context.operator.write(
-              `Invalid manual Probe: ${reason}; retained handoff=${file}`,
-            ),
-        });
+            next: (assignmentId, previous) => {
+              const file = path.join(
+                directory,
+                `${input.number}-manual-probe-${randomUUID()}.json`,
+              );
+              progress.manualProbe = Object.assign(previous ?? {}, {
+                path: file,
+                assignmentId,
+              });
+              context.retained?.set(file, undefined);
+              return progress.manualProbe;
+            },
+            allocated: (file) => audit("started", null, file),
+            submit: (action) => action(),
+            waitForHandoffPoll: () =>
+              conversation.waitForHandoffPoll(context.clock),
+            rejected: (file, reason) =>
+              context.operator.write(
+                `Invalid manual Probe: ${reason}; retained handoff=${file}`,
+              ),
+          });
+        // Cancellation permits only a bounded best-effort takeover; live Pauses have no deadline.
+        if (alreadyCancelled)
+          await boundedOperation(
+            probe,
+            "Cancelled manual Session Probe",
+            conversation.signal,
+          );
+        else await probe();
         if (opened) break;
         // The retained result proves the old conversation, not ownership of a new live handle.
         delete progress.manualProbe;

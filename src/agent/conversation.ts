@@ -222,8 +222,10 @@ export class NativeConversation {
   async waitForHandoffPoll(clock: Clock) {
     this.check();
     if (!this.adapter.subscribeSessionEvents) {
-      await clock.sleep(250, this.signal);
-      this.check();
+      await cancellableOperation(
+        () => clock.sleep(250, this.signal),
+        this.signal,
+      );
       return;
     }
     if (this.ready) return;
@@ -297,6 +299,7 @@ export class NativeConversation {
       | (AssignmentSubmission & { messageId: string })
       | (() => Promise<AssignmentSubmission & { messageId: string }>),
     shouldSend?: () => Promise<boolean>,
+    shouldDeliver?: () => Promise<boolean>,
   ): Promise<boolean> {
     let expired = false;
     let acknowledged = false;
@@ -308,48 +311,55 @@ export class NativeConversation {
       this.operator?.advance
         ? this.operator.advance(action, undefined, this.signal)
         : action();
-    const next = this.queue.then(async () => {
+    const admitted = async (
+      guard: (() => Promise<boolean>) | undefined,
+      action: () => Promise<boolean>,
+    ): Promise<boolean> => {
       for (;;) {
         const revision = await advance(async () => {
           this.check();
           if (expired) return undefined;
           const revision = this.operator?.admissionRevision?.() ?? 0;
-          if (shouldSend && !(await shouldSend())) return undefined;
+          if (guard && !(await guard())) return undefined;
           return revision;
         });
         if (revision === undefined) return false;
         const sent = await advance(async () => {
           this.check();
-          if (expired) return true;
-          if (
-            shouldSend &&
-            revision !== (this.operator?.admissionRevision?.() ?? 0)
-          )
-            return false;
-          const prepared =
-            typeof message === "function" ? await message() : message;
-          // A persisted intent may have opened an operator Pause. Re-admit before I/O.
-          const deliver = async () => {
-            this.check();
-            if (expired) return true;
-            this.activeHandoff = prepared.handoffPath;
-            this.ready = false;
-            this.recheckPending = false;
-            this.readiness = new AbortController();
-            startDelivery();
-            await this.adapter.sendMessage(this.opened!.handle, {
-              messageId: prepared.messageId,
-              assignmentId: prepared.assignmentId,
-              text: prepared.text,
-            });
-            acknowledged = true;
-            return true;
-          };
-          return typeof message === "function" ? advance(deliver) : deliver();
+          if (expired) return false;
+          if (guard && revision !== (this.operator?.admissionRevision?.() ?? 0))
+            return undefined;
+          return action();
         });
-        if (sent) return acknowledged;
+        if (sent !== undefined) return sent;
       }
-    });
+    };
+    const next = this.queue.then(() =>
+      admitted(shouldSend, async () => {
+        const prepared =
+          typeof message === "function" ? await message() : message;
+        const deliver = async () => {
+          this.check();
+          if (expired) return false;
+          this.activeHandoff = prepared.handoffPath;
+          this.ready = false;
+          this.recheckPending = false;
+          this.readiness = new AbortController();
+          startDelivery();
+          await this.adapter.sendMessage(this.opened!.handle, {
+            messageId: prepared.messageId,
+            assignmentId: prepared.assignmentId,
+            text: prepared.text,
+          });
+          acknowledged = true;
+          return true;
+        };
+        // Persistence can block admission or allow new evidence on a recovery path.
+        return typeof message === "function"
+          ? admitted(shouldDeliver, deliver)
+          : deliver();
+      }),
+    );
     this.queue = next.then(
       () => undefined,
       () => undefined,
