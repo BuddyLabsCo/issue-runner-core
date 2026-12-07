@@ -13,7 +13,7 @@ import { LocalGitWorkspace } from "./adapters/git-workspace.ts";
 import {
   adapterContractVersion,
   type PlatformAdapter,
-  type LiveRun,
+  type RunStatus,
 } from "./adapter.ts";
 import { cancellableOperation } from "./run/operations.ts";
 import type {
@@ -27,10 +27,10 @@ import type { CliOptions } from "./cli-entry.ts";
 import {
   runProject,
   liveRunIdentity,
-  readLiveRun,
   type RunOptions,
   type RunSummary,
 } from "./run/run.ts";
+import { RunProgress } from "./run/status.ts";
 import { TerminalConfirmations } from "./run/confirmations.ts";
 import { renderRunReport } from "./run/report.ts";
 import {
@@ -47,7 +47,8 @@ export interface CliDependencies extends CliOptions {
   codeHost?: CodeHost;
   gitWorkspace?: GitWorkspace;
   signal?: AbortSignal;
-  registerRun?(getRun: () => LiveRun): Promise<() => Promise<void>>;
+  waitForExit?(): Promise<void>;
+  registerRun?(getRun: () => RunStatus): Promise<() => Promise<void>>;
   onPauseControl?(control: TerminalConfirmations): void;
 }
 
@@ -72,12 +73,14 @@ export async function launchCli(
   const cancel = () => controller.abort();
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
+  const operator = new TerminalOperator(controller.signal);
   try {
     const result = await executeCli(argv, {
       ...options,
       ...workflow,
       launchDirectory: process.cwd(),
-      operator: new TerminalOperator(controller.signal),
+      operator,
+      waitForExit: () => operator.waitForExit(),
       signal: controller.signal,
       registerRun: registerLiveRun,
     });
@@ -284,6 +287,7 @@ export async function executeRun(
   let confirmations: TerminalConfirmations | undefined;
   let unregister: (() => Promise<void>) | undefined;
   let finished = false;
+  let completeSnapshot: ((summary: RunSummary) => void) | undefined;
   let disposed = false;
   const dispose = async () => {
     if (disposed || typeof adapter?.dispose !== "function") return;
@@ -394,9 +398,25 @@ export async function executeRun(
       liveRunId,
       timestamp,
     );
+    const progress = new RunProgress();
+    if (options.selector === "issue")
+      for (const number of options.issueTicket === undefined
+        ? loaded.config.issueList
+        : [options.issueTicket])
+        progress.discover(number);
+    if (loaded.config.targetBranch)
+      identity.targetBranch = loaded.config.targetBranch;
     const control = confirmations;
-    unregister = await dependencies.registerRun?.(() =>
-      readLiveRun(identity, control, signal, finished),
+    let finalSnapshot: RunStatus | undefined;
+    completeSnapshot = (summary) => {
+      finalSnapshot = progress.snapshot(identity, control, signal, logPath, {
+        summary,
+        finishedAt: clock.now().toISOString(),
+      });
+    };
+    unregister = await dependencies.registerRun?.(
+      () =>
+        finalSnapshot ?? progress.snapshot(identity, control, signal, logPath),
     );
     dependencies.onPauseControl?.(confirmations);
     await supervisedAuditWrite(() => audit.create(), operator, signal);
@@ -408,6 +428,7 @@ export async function executeRun(
       dependencies.codeHost ?? new GitHubCodeHost(),
       {
         audit,
+        progress,
         runId: liveRunId,
         runArguments: [...argv],
         onTargetBranch: (branch) => {
@@ -470,13 +491,26 @@ export async function executeRun(
         ? renderRunReport(failed)
         : `Startup ${cancelled ? "cancelled" : "failed"} (${dependencies.commandName}): ${reason.replace(/\s+/gu, " ").trim()}`,
     );
+    summary = failed;
     return { exitCode: 1, summary: failed, logPath };
   } finally {
     confirmations?.finish();
     finished = true;
     await dispose();
-    await unregister?.().catch(() =>
-      dependencies.operator.write("Live Run registry cleanup failed"),
-    );
+    try {
+      if (
+        unregister &&
+        summary &&
+        summary.outcome !== "cancelled" &&
+        !dependencies.signal?.aborted
+      ) {
+        completeSnapshot?.(summary);
+        await dependencies.waitForExit?.();
+      }
+    } finally {
+      await unregister?.().catch(() =>
+        dependencies.operator.write("Live Run registry cleanup failed"),
+      );
+    }
   }
 }

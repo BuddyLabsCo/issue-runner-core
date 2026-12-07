@@ -15,7 +15,8 @@ import type {
   GitWorkspace,
   Ticket,
 } from "./contracts.ts";
-import type { PlatformAdapter, RunIdentity, LiveRun } from "../adapter.ts";
+import type { PlatformAdapter, RunIdentity } from "../adapter.ts";
+import type { RunProgress } from "./status.ts";
 import { ownSessions } from "../agent/conversation.ts";
 import type { AuditLog } from "../audit.ts";
 import type { ImplementationProgress } from "../recovery.ts";
@@ -56,6 +57,7 @@ export interface RunContext {
   adapter: PlatformAdapter;
   manualAdapter: PlatformAdapter;
   signal?: AbortSignal;
+  progress?: RunProgress;
   retained?: Map<string, ImplementationProgress | undefined>;
   reports?: TicketReport[];
   viewer?: ViewerLookup;
@@ -111,24 +113,6 @@ export function liveRunIdentity(
   };
 }
 
-export function readLiveRun(
-  run: RunIdentity,
-  control: TerminalConfirmations,
-  signal: AbortSignal,
-  finished: boolean,
-): LiveRun {
-  return {
-    run: { ...run },
-    state: signal.aborted
-      ? "cancelling"
-      : finished
-        ? "completed"
-        : control.pauses.some(({ scope }) => scope.kind === "run")
-          ? "paused"
-          : "running",
-  };
-}
-
 export async function runProject(
   options: RunOptions,
   loaded: LoadedProject,
@@ -136,14 +120,16 @@ export async function runProject(
   codeHost: CodeHost,
   context: RunSetup,
 ): Promise<RunSummary> {
-  const retained = new Map<string, ImplementationProgress | undefined>();
+  const retained =
+    context.progress?.retained ??
+    new Map<string, ImplementationProgress | undefined>();
   let summary: RunSummary = {
     outcome: "incomplete",
     runId: context.runId,
     project: options.project,
     parentTicket: options.parentTicket ?? options.issueTicket ?? 0,
     targetBranch: loaded.config.targetBranch ?? "unresolved",
-    tickets: [],
+    tickets: context.progress?.reports ?? [],
   };
   try {
     return (summary = await executeProject(
@@ -391,6 +377,10 @@ async function executeProject(
     tickets: BatchTicket[],
     selection?: Awaited<ReturnType<typeof selectBatch>>,
   ) => {
+    for (const ticket of tickets)
+      context.progress?.discover(ticket.number, ticket.state === "closed");
+    for (const number of selection?.batch ?? [])
+      context.progress?.discover(number);
     base = undefined;
     return runBatch({
       tickets,
@@ -443,6 +433,10 @@ async function executeProject(
       signal,
       summary,
       recoveredBatch: pending.batch.length > 0 || pending.completedCheckpoint,
+      onDiscovery: (tickets) => {
+        for (const ticket of tickets)
+          context.progress?.discover(ticket.number, ticket.state === "closed");
+      },
       eligibleIssues: (tickets) =>
         eligibleIssueNumbers({
           tickets,

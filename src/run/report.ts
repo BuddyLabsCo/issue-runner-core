@@ -47,8 +47,10 @@ export async function reportTicket(
     retainedWorktrees: [],
   };
   input.context.reports?.push(report);
+  let deferred = false;
   const capture = async (action: () => Promise<RunSummary>) => {
     let result: RunSummary | undefined;
+    deferred = false;
     try {
       result = await action();
       report.status =
@@ -64,6 +66,7 @@ export async function reportTicket(
       report.detail = error instanceof Error ? error.message : String(error);
       throw error;
     } finally {
+      if (!deferred) input.context.progress?.settled.add(report);
       const progress = [...(input.context.retained?.values() ?? [])].find(
         (saved) =>
           saved?.ticket === input.number &&
@@ -104,8 +107,10 @@ export async function reportTicket(
         ...input,
         ...(input.deferIntegration
           ? {
-              deferIntegration: (pullRequest, complete) =>
-                input.deferIntegration!(pullRequest, () => capture(complete)),
+              deferIntegration: (pullRequest, complete) => {
+                deferred = true;
+                input.deferIntegration!(pullRequest, () => capture(complete));
+              },
             }
           : {}),
       },

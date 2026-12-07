@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createProject, validConfig } from "../support/cli-project.ts";
-import type { LiveRun } from "../../src/adapter.ts";
+import type { LiveRun, RunStatus } from "../../src/adapter.ts";
 
 const platform = fileURLToPath(
   new URL("../fixtures/mcp-platform.ts", import.meta.url),
@@ -97,7 +97,7 @@ await test(
     });
     assert.deepEqual(
       (await client.listTools()).tools.map((tool) => tool.name),
-      ["listRuns"],
+      ["listRuns", "getRunStatus"],
     );
     const publicResults: string[] = [];
     const list = async () => {
@@ -140,6 +140,22 @@ await test(
     assert.deepEqual(second.run.selection, { kind: "issue", issueNumber: 7 });
     assert.ok(!("targetBranch" in first.run));
     assert.equal(second.run.targetBranch, "main");
+    const status = async (runId: string) => {
+      const result = await client.callTool({
+        name: "getRunStatus",
+        arguments: { runId },
+      });
+      assert.equal(result.isError, undefined);
+      return result.structuredContent as RunStatus;
+    };
+    const initializing = await status(first.run.runId);
+    assert.equal(initializing.state, "paused");
+    assert.equal(initializing.pauses[0]?.scope.kind, "run");
+    const local = await status(second.run.runId);
+    assert.equal(local.state, "running");
+    assert.equal(local.issues[0]?.issue.issueNumber, 7);
+    assert.equal(local.pauses[0]?.scope.kind, "issue");
+
     const registry = join(home, ".issue-runner", "active-runs");
     const entries = await readdir(registry);
     assert.equal(entries.length, 2);

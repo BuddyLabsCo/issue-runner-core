@@ -197,6 +197,7 @@ export async function runDocumentation(
         { retry: "manual" },
       );
     }
+    context.progress?.discover(maintenance.ticket!, false, "maintenance");
     const recoveredDelivery = maintenance.phase === "delivered";
     const result = recoveredDelivery
       ? {
