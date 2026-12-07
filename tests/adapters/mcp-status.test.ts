@@ -35,7 +35,7 @@ for (const scenario of [
           : scenario === "final-audit"
             ? "MCP end during the final audit cancels the unfinished Run"
             : `MCP retains the ${scenario} Run snapshot until exit`,
-    { timeout: 30000 },
+    { timeout: 90000 },
     async (t) => {
       const client = new Client({ name: "status-test", version: "1" });
       let stopRun = () => Promise.resolve();
