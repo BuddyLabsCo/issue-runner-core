@@ -29,6 +29,10 @@
     "./cli": {
       "types": "./dist/cli-entry.d.ts",
       "default": "./dist/cli-entry.js"
+    },
+    "./mcp": {
+      "types": "./dist/adapters/mcp.d.ts",
+      "default": "./dist/adapters/mcp.js"
     }
   },
   "files": [
@@ -68,6 +72,7 @@
     "typescript-eslint": "8.70.0"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "cac": "7.0.0",
     "yaml": "2.9.1"
   },

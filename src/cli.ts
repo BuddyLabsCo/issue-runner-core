@@ -6,8 +6,15 @@ import { initializeProject, loadProject } from "./config.ts";
 import { AuditLog } from "./audit.ts";
 import { GitHubTracker } from "./adapters/github-tracker.ts";
 import { GitHubCodeHost } from "./adapters/github-code-host.ts";
+import { runMcp } from "./adapters/mcp.ts";
+import { registerLiveRun } from "./adapters/run-registry.ts";
+import { TerminalOperator } from "./adapters/terminal.ts";
 import { LocalGitWorkspace } from "./adapters/git-workspace.ts";
-import { adapterContractVersion, type PlatformAdapter } from "./adapter.ts";
+import {
+  adapterContractVersion,
+  type PlatformAdapter,
+  type LiveRun,
+} from "./adapter.ts";
 import { cancellableOperation } from "./run/operations.ts";
 import type {
   Tracker,
@@ -17,7 +24,13 @@ import type {
   OperatorIO,
 } from "./run/contracts.ts";
 import type { CliOptions } from "./cli-entry.ts";
-import { runProject, type RunOptions, type RunSummary } from "./run/run.ts";
+import {
+  runProject,
+  liveRunIdentity,
+  readLiveRun,
+  type RunOptions,
+  type RunSummary,
+} from "./run/run.ts";
 import { TerminalConfirmations } from "./run/confirmations.ts";
 import { renderRunReport } from "./run/report.ts";
 import {
@@ -34,7 +47,45 @@ export interface CliDependencies extends CliOptions {
   codeHost?: CodeHost;
   gitWorkspace?: GitWorkspace;
   signal?: AbortSignal;
+  registerRun?(getRun: () => LiveRun): Promise<() => Promise<void>>;
   onPauseControl?(control: TerminalConfirmations): void;
+}
+
+export async function launchCli(
+  options: CliOptions,
+  workflow: Pick<
+    CliDependencies,
+    "tracker" | "codeHost" | "gitWorkspace" | "clock"
+  > = {},
+): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "mcp") {
+    if (argv.length !== 1) {
+      console.error(`Startup failed: usage: ${options.commandName} mcp`);
+      process.exitCode = 1;
+      return;
+    }
+    await runMcp();
+    return;
+  }
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once("SIGINT", cancel);
+  process.once("SIGTERM", cancel);
+  try {
+    const result = await executeCli(argv, {
+      ...options,
+      ...workflow,
+      launchDirectory: process.cwd(),
+      operator: new TerminalOperator(controller.signal),
+      signal: controller.signal,
+      registerRun: registerLiveRun,
+    });
+    process.exitCode = result.exitCode;
+  } finally {
+    process.removeListener("SIGINT", cancel);
+    process.removeListener("SIGTERM", cancel);
+  }
 }
 
 export interface CliResult {
@@ -48,6 +99,7 @@ const usage = (
 ) => `usage: ${commandName} <command> [options]
 
 Commands:
+  mcp                           Discover live Runs through stdio MCP
   init --project <project-key>  Create config.yaml and three Project prompts
   run --project <project-key> (--parent <number> | --issue [<number>] | --document)
 
@@ -230,6 +282,7 @@ export async function executeRun(
   let runId: string | undefined;
   let adapter: PlatformAdapter | undefined;
   let confirmations: TerminalConfirmations | undefined;
+  let unregister: (() => Promise<void>) | undefined;
   let finished = false;
   let disposed = false;
   const dispose = async () => {
@@ -260,7 +313,6 @@ export async function executeRun(
     )
       throw new Error("issueList must not be empty for value-less --issue");
     targetBranch = loaded.config.targetBranch ?? "unresolved";
-    const liveRunId = (runId = randomUUID());
     const module = dependencies.adapter;
     if (module?.contractVersion !== adapterContractVersion)
       throw new Error("Platform Adapter requires contractVersion 1");
@@ -310,6 +362,7 @@ export async function executeRun(
       sleep: (ms: number, signal = dependencies.signal) =>
         delay(ms, undefined, signal ? { signal } : {}),
     };
+    const liveRunId = (runId = randomUUID());
     const timestamp = clock.now().toISOString();
     const audit = new AuditLog(
       loaded.directory,
@@ -335,6 +388,16 @@ export async function executeRun(
       confirmations,
       { clock, logPath: audit.path },
     );
+    const identity = liveRunIdentity(
+      options,
+      loaded.config.repository,
+      liveRunId,
+      timestamp,
+    );
+    const control = confirmations;
+    unregister = await dependencies.registerRun?.(() =>
+      readLiveRun(identity, control, signal, finished),
+    );
     dependencies.onPauseControl?.(confirmations);
     await supervisedAuditWrite(() => audit.create(), operator, signal);
     logPath = audit.path;
@@ -347,6 +410,9 @@ export async function executeRun(
         audit,
         runId: liveRunId,
         runArguments: [...argv],
+        onTargetBranch: (branch) => {
+          identity.targetBranch = branch;
+        },
         clock,
         operator,
         controller,
@@ -409,5 +475,8 @@ export async function executeRun(
     confirmations?.finish();
     finished = true;
     await dispose();
+    await unregister?.().catch(() =>
+      dependencies.operator.write("Live Run registry cleanup failed"),
+    );
   }
 }
