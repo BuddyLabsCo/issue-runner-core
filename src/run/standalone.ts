@@ -153,6 +153,8 @@ async function executeStandalone(
         tracker,
         read,
       );
+      for (const child of children)
+        context.progress?.discover(child.number, child.state === "closed");
       if (!children.some((child) => child.number === number))
         return {
           ticket: { number, state: "open", stateReason: null },
@@ -210,6 +212,10 @@ async function executeStandalone(
         read,
         viewer: viewerOf(context),
         restarting,
+        onDiscovery: (children) => {
+          for (const child of children)
+            context.progress?.discover(child.number, child.state === "closed");
+        },
         ...(context.advance ? { advance: context.advance } : {}),
         ...(input.parentTicket === undefined
           ? {}

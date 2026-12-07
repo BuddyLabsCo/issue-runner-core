@@ -496,7 +496,6 @@ export async function executeRun(
   } finally {
     confirmations?.finish();
     finished = true;
-    await dispose();
     try {
       if (
         unregister &&
@@ -508,6 +507,7 @@ export async function executeRun(
         await dependencies.waitForExit?.();
       }
     } finally {
+      await dispose();
       await unregister?.().catch(() =>
         dependencies.operator.write("Live Run registry cleanup failed"),
       );

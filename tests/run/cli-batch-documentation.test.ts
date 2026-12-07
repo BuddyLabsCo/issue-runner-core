@@ -317,7 +317,25 @@ await test("a command version upgrade recovers pending documentation before pare
     before.execution_id,
   );
   await assert.rejects(access(before.invocation!.path), { code: "ENOENT" });
+  // Crash after maintenance completion was recorded but before the Batch completion.
+  await publish(batchFile, { ...batch, completed: undefined });
+  let readStatus!: () => import("../../src/adapter.ts").RunStatus;
+  Object.assign(fixture.dependencies, {
+    async registerRun(read: typeof readStatus) {
+      readStatus = read;
+      return () => Promise.resolve();
+    },
+  });
   assert.equal((await fixture.run()).summary.outcome, "succeeded");
+  assert.deepEqual(
+    readStatus().issues.find(({ issue }) => issue.issueNumber === 100),
+    {
+      issue: { issueNumber: 100 },
+      kind: "maintenance",
+      phase: "completed",
+      outcome: "completed",
+    },
+  );
   assert.equal(fixture.maintenance.length, 1);
 });
 

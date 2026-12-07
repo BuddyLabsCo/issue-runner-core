@@ -3,6 +3,8 @@ import { promptAssignment } from "../support/prompt-assignment.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { child, parentDeliveryRun, parentRun } from "../support/parent-run.ts";
+import { RunFault } from "../../src/run/operations.ts";
+import { documentationNoChange } from "../support/batch-documentation-run.ts";
 import { publish } from "../support/implementation-run.ts";
 
 await test("run cancellation during Git setup prevents substantive Agent dispatch", async (t) => {
@@ -212,4 +214,56 @@ await test("run cancellation during recovery startup prevents continue in the re
   assert.deepEqual(fixture.dispatched, []);
   assert.deepEqual(followups, []);
   assert.deepEqual(fixture.writes, ["label:51", "assignee:51"]);
+});
+
+await test("no-change revalidation exposes new children before an active Batch fails", async (t) => {
+  const children = [child(51)];
+  const fixture = await parentDeliveryRun(t, children);
+  let readStatus!: () => import("../../src/adapter.ts").RunStatus;
+  Object.assign(fixture.dependencies, {
+    async registerRun(read: typeof readStatus) {
+      readStatus = read;
+      return () => Promise.resolve();
+    },
+  });
+  let submitted = false;
+  const submit = fixture.dependencies.terminalPlugin.onInput.bind(
+    fixture.dependencies.terminalPlugin,
+  );
+  fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
+    if (text.startsWith("Implementation assignment\n")) {
+      const assignment = promptAssignment(text) as { path: string };
+      children.push(child(52));
+      submitted = true;
+      await publish(assignment.path, documentationNoChange);
+    } else await submit(tab, text);
+  };
+  const getTicket = fixture.dependencies.tracker.getTicket.bind(
+    fixture.dependencies.tracker,
+  );
+  let observed = false;
+  fixture.dependencies.tracker.getTicket = async (...args) => {
+    if (submitted) {
+      const status = readStatus();
+      assert.notEqual(status.state, "completed");
+      assert.deepEqual(
+        status.issues.find(({ issue }) => issue.issueNumber === 52),
+        {
+          issue: { issueNumber: 52 },
+          phase: "pending",
+          kind: "delivery",
+        },
+      );
+      observed = true;
+      throw new RunFault("stop active Batch before rediscovery");
+    }
+    return getTicket(...args);
+  };
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "failed");
+  assert.ok(observed);
+  assert.equal(
+    readStatus().issues.find(({ issue }) => issue.issueNumber === 52)?.phase,
+    "pending",
+  );
 });

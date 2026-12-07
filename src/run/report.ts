@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { executionCheckpointPath } from "../recovery.ts";
 import type { RunSetup, RunSummary } from "./run.ts";
 import type { runStandalone } from "./standalone.ts";
 import { OperatorCancelled, TicketSkipped } from "./operations.ts";
@@ -47,6 +48,13 @@ export async function reportTicket(
     retainedWorktrees: [],
   };
   input.context.reports?.push(report);
+  const executionFile = executionCheckpointPath(
+    input.loaded.directory,
+    input.context.inputHash,
+    input.number,
+    input.documentation,
+  );
+  input.context.progress?.executionPaths.set(input.number, executionFile);
   let deferred = false;
   const capture = async (action: () => Promise<RunSummary>) => {
     let result: RunSummary | undefined;
@@ -67,11 +75,9 @@ export async function reportTicket(
       throw error;
     } finally {
       if (!deferred) input.context.progress?.settled.add(report);
-      const progress = [...(input.context.retained?.values() ?? [])].find(
-        (saved) =>
-          saved?.ticket === input.number &&
-          (saved.purpose === "documentation") === Boolean(input.documentation),
-      );
+      if (input.documentation && result?.outcome === "succeeded")
+        input.context.progress?.maintenanceCleanup.add(input.number);
+      const progress = input.context.retained?.get(executionFile);
       const publication = progress?.publication;
       report.pullRequest = publication?.pullRequest?.number ?? null;
       report.pullRequestUrl = publication?.pullRequest?.url ?? null;

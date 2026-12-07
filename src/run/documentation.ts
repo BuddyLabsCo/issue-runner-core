@@ -133,11 +133,13 @@ export async function runDocumentation(
         throw new Error(
           "unable to recover: invalid documentation maintenance checkpoint",
         );
-      if (saved.phase === "completed" && input.batch)
+      if (saved.phase === "completed" && input.batch) {
+        context.progress?.discover(saved.ticket as number, true, "maintenance");
         return {
           ...summary,
           outcome: "succeeded",
         };
+      }
       if (
         saved.phase !== "completed" &&
         (saved.phase !== "skipped" || input.batch)
@@ -145,6 +147,8 @@ export async function runDocumentation(
         maintenance = saved as unknown as MaintenanceProgress;
     }
     issueNumber = maintenance.ticket;
+    if (issueNumber !== undefined)
+      context.progress?.discover(issueNumber, false, "maintenance");
     context.ownershipId = maintenance.ownership_id;
     if (maintenance.ticket === undefined) {
       const label = loaded.config.maintenanceTicket.label;
@@ -191,13 +195,13 @@ export async function runDocumentation(
               "Created Maintenance Ticket is not standalone and labelled",
             );
           issueNumber = maintenance.ticket = ticket.number;
+          context.progress?.discover(issueNumber, false, "maintenance");
           maintenance.phase = "ticket_created";
           await persist();
         },
         { retry: "manual" },
       );
     }
-    context.progress?.discover(maintenance.ticket!, false, "maintenance");
     const recoveredDelivery = maintenance.phase === "delivered";
     const result = recoveredDelivery
       ? {
@@ -216,6 +220,7 @@ export async function runDocumentation(
         ...result,
         outcome: result.outcome === "no_work" ? "incomplete" : result.outcome,
       };
+    context.progress?.maintenanceCleanup.add(maintenance.ticket!);
     maintenance.phase = "delivered";
     await persist();
     const executionFile = executionCheckpointPath(
@@ -224,7 +229,9 @@ export async function runDocumentation(
       maintenance.ticket!,
       true,
     );
-    context.retained?.set(executionFile, undefined);
+    context.progress?.executionPaths.set(maintenance.ticket!, executionFile);
+    if (!context.retained?.has(executionFile))
+      context.retained?.set(executionFile, undefined);
     const progress = await restoreExecution({
       file: executionFile,
       loaded,
@@ -278,6 +285,7 @@ export async function runDocumentation(
     });
     maintenance.phase = "completed";
     await persist();
+    context.progress?.maintenanceCleanup.delete(maintenance.ticket!);
     return result;
   } catch (error) {
     if (

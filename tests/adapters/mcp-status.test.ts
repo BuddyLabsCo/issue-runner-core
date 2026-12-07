@@ -15,14 +15,17 @@ const platform = fileURLToPath(
   new URL("../fixtures/mcp-platform.ts", import.meta.url),
 );
 
-for (const scenario of ["success", "failed", "manual"] as const) {
+for (const scenario of ["success", "failed", "manual", "cancelled"] as const) {
   await test(
-    `MCP retains the ${scenario} Run snapshot until a key exits`,
+    scenario === "cancelled"
+      ? "MCP observes FIFO Pauses and cancellation through disposal"
+      : `MCP retains the ${scenario} Run snapshot until a key exits`,
     { timeout: 30000 },
     async (t) => {
       const { root, directory } = await createProject(t, {
         ...validConfig,
-        maxBatchSize: 1,
+        maxBatchSize: scenario === "cancelled" ? 2 : 1,
+        operationRetry: 0,
         targetBranch: "main",
         workflow: { review: false },
       });
@@ -58,7 +61,7 @@ for (const scenario of ["success", "failed", "manual"] as const) {
         child.once("close", resolve),
       );
       t.after(async () => {
-        child.kill();
+        child.kill("SIGKILL");
         await exited;
       });
       const client = new Client({ name: "status-test", version: "1" });
@@ -97,11 +100,65 @@ for (const scenario of ["success", "failed", "manual"] as const) {
         if (response.isError) return;
         return response.structuredContent as RunStatus;
       };
-      if (scenario !== "failed") {
-        const active = await until(async () => {
+      const release = (name: string) => writeFile(join(root, name), "");
+      if (scenario === "cancelled") {
+        const local = await until(async () => {
+          const status = await read();
+          return status?.pauses.length === 1 ? status : undefined;
+        });
+        assert.equal(local.state, "running");
+        assert.equal(local.pauses[0]?.scope.kind, "issue");
+        await release("release-fetch");
+        const queued = await until(async () => {
+          const status = await read();
+          return status?.pauses.length === 2 ? status : undefined;
+        });
+        assert.equal(queued.state, "paused");
+        assert.deepEqual(
+          queued.pauses.map(({ scope, state }) => [scope.kind, state]),
+          [
+            ["issue", "active"],
+            ["run", "queued"],
+          ],
+        );
+        assert.equal(queued.pauses[0]?.pauseId, local.pauses[0]?.pauseId);
+        child.stdin.write("q\n");
+        const cancelling = await until(async () => {
+          const status = await read();
+          return status?.state === "cancelling" &&
+            output.includes("Adapter disposal started")
+            ? status
+            : undefined;
+        });
+        assert.deepEqual(cancelling.pauses, []);
+        assert.doesNotMatch(output, /Press any key to exit/u);
+        await release("release-disposal");
+        assert.equal(await exited, 1);
+        assert.equal(output.match(/Adapter disposal complete/gu)?.length, 1);
+        return;
+      }
+      if (scenario === "success") {
+        const initial = await until(async () => {
+          const status = await read();
+          return status?.issues.some(
+            ({ issue, outcome }) =>
+              issue.issueNumber === 52 && outcome === "no_work",
+          )
+            ? status
+            : undefined;
+        });
+        assert.equal(
+          initial.issues.find(({ issue }) => issue.issueNumber === 52)?.phase,
+          "completed",
+        );
+        await release("release-discovery");
+      }
+      const activeIssue = (number: number) =>
+        until(async () => {
           const status = await read();
           return status?.issues.some(
             ({ issue, phase }) =>
+              issue.issueNumber === number &&
               phase === "agent" &&
               issue.assignmentId &&
               issue.nativeSessionReference,
@@ -109,18 +166,48 @@ for (const scenario of ["success", "failed", "manual"] as const) {
             ? status
             : undefined;
         });
-        assert.equal(active.issues[0]?.issue.issueNumber, 51);
-        assert.ok(active.issues[0]?.issue.executionId);
-        assert.equal(active.issues[0]?.issue.stage, "implement");
-        assert.ok(active.issues[0]?.issue.worktree);
-        if (scenario === "success") {
-          assert.deepEqual(active.issues[1], {
+      const active = await activeIssue(51);
+      const first = active.issues.find(
+        ({ issue }) => issue.issueNumber === 51,
+      )!;
+      assert.ok(first.issue.executionId);
+      assert.equal(first.issue.stage, "implement");
+      assert.ok(first.issue.worktree);
+      if (scenario === "success") {
+        assert.deepEqual(
+          active.issues.find(({ issue }) => issue.issueNumber === 52),
+          {
             issue: { issueNumber: 52 },
             kind: "delivery",
             phase: "pending",
-          });
-        } else assert.equal(active.issues.length, 1);
-        await writeFile(join(root, "release-agent"), "");
+          },
+        );
+        assert.deepEqual(
+          active.issues.find(({ issue }) => issue.issueNumber === 53),
+          {
+            issue: { issueNumber: 53 },
+            kind: "delivery",
+            phase: "pending",
+          },
+        );
+      } else assert.equal(active.issues.length, 1);
+      await release("release-agent-51");
+      if (scenario === "success") {
+        await activeIssue(52);
+        await release("release-agent-52");
+        const third = await activeIssue(53);
+        assert.equal(third.state, "running");
+        assert.equal(
+          third.issues.find(({ issue }) => issue.issueNumber === 52)?.outcome,
+          "completed",
+        );
+        await release("release-agent-53");
+        const cleaning = await until(async () =>
+          output.includes("Final Session cleanup started") ? read() : undefined,
+        );
+        assert.notEqual(cleaning.state, "completed");
+        assert.doesNotMatch(output, /Press any key to exit/u);
+        await release("release-close-53");
       }
       const final = await until(async () => {
         const status = await read();
@@ -151,11 +238,31 @@ for (const scenario of ["success", "failed", "manual"] as const) {
         ),
       );
       if (scenario === "failed") {
-        assert.match(final.failure!.message, /scripted discovery failure/u);
+        assert.match(final.failure!.message, /scripted publication failure/u);
+        assert.equal(
+          final.issues[0]?.issue.executionId,
+          first.issue.executionId,
+        );
+        assert.ok(
+          final.retainedEvidence?.some(
+            ({ issueNumber, executionId, paths, worktrees }) =>
+              issueNumber === 51 &&
+              executionId === first.issue.executionId &&
+              paths.length &&
+              worktrees.length,
+          ),
+        );
+        const retained = final.retainedEvidence!.find(
+          ({ issueNumber }) => issueNumber === 51,
+        )!;
+        for (const path of retained.paths) await readFile(path);
       } else {
-        assert.match(
-          output,
-          /Session cleanup complete[\s\S]*Press any key to exit/u,
+        const completedCloses = [
+          ...output.matchAll(/Session cleanup complete (\d+)/gu),
+        ].map((match) => Number(match[1]));
+        assert.deepEqual(
+          completedCloses,
+          scenario === "success" ? [51, 52, 53] : [51],
         );
         assert.deepEqual(
           final.issues.map(({ issue }) => issue.issueNumber),
@@ -182,9 +289,11 @@ for (const scenario of ["success", "failed", "manual"] as const) {
         }
       }
       assert.deepEqual(await read(), final);
+      assert.doesNotMatch(output, /Adapter disposal started/u);
       assert.equal(child.exitCode, null);
       child.stdin.write("x");
       assert.equal(await exited, scenario === "success" ? 0 : 1);
+      assert.equal(output.match(/Adapter disposal complete/gu)?.length, 1);
       assert.equal(
         (await client.callTool({ name: "getRunStatus", arguments: { runId } }))
           .isError,

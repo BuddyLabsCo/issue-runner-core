@@ -1,4 +1,5 @@
 import type {
+  IssueOutcome,
   IssuePhase,
   IssueStatus,
   RunIdentity,
@@ -50,11 +51,30 @@ function phaseOf(progress: ImplementationProgress | undefined): IssuePhase {
     : "publishing";
 }
 
+function reportOutcome(
+  report: TicketReport | undefined,
+  progress: ImplementationProgress | undefined,
+  unfinishedCleanup?: RunSummary,
+): IssueOutcome {
+  if (unfinishedCleanup)
+    return unfinishedCleanup.outcome === "failed" ? "failed" : "incomplete";
+  if (!report) return "incomplete";
+  if (report.status === "PR ready") return "pr_ready";
+  if (
+    report.status === "completed" &&
+    progress?.result?.outcome === "no_change"
+  )
+    return "no_change";
+  return report.status;
+}
+
 // Project workflow facts, not a second execution state machine.
 export class RunProgress {
   readonly retained = new Map<string, ImplementationProgress | undefined>();
   readonly reports: TicketReport[] = [];
   readonly settled = new Set<TicketReport>();
+  readonly executionPaths = new Map<number, string>();
+  readonly maintenanceCleanup = new Set<number>();
   readonly repairs = new Map<number, RepairPauseContext>();
   private readonly known = new Map<number, IssueStatus>();
 
@@ -64,13 +84,19 @@ export class RunProgress {
     kind: IssueStatus["kind"] = "delivery",
   ): void {
     if (!Number.isSafeInteger(number) || number <= 0) return;
-    const existing = this.known.get(number);
-    if (!existing || (closed && existing.phase === "pending"))
+    if (!this.reports.some((report) => report.ticket === number))
       this.known.set(number, {
         issue: { issueNumber: number },
         kind,
         phase: closed ? "completed" : "pending",
-        ...(closed ? { outcome: "no_work" as const } : {}),
+        ...(closed
+          ? {
+              outcome:
+                kind === "maintenance"
+                  ? ("completed" as const)
+                  : ("no_work" as const),
+            }
+          : {}),
       });
   }
 
@@ -82,49 +108,48 @@ export class RunProgress {
     final?: { summary: RunSummary; finishedAt: string },
   ): RunStatus {
     const issues = new Map(this.known);
-    for (const report of this.reports) {
-      const progress = [...this.retained.values()]
-        .reverse()
-        .find(
-          (saved) =>
-            saved?.ticket === report.ticket &&
-            (saved.purpose === "documentation") ===
-              (report.kind === "maintenance"),
-        );
-      const repair = this.repairs.get(report.ticket);
+    const reports = new Map(
+      this.reports.map((report) => [report.ticket, report]),
+    );
+    for (const number of new Set([
+      ...reports.keys(),
+      ...this.maintenanceCleanup,
+    ])) {
+      const report = reports.get(number);
+      const progress = this.retained.get(this.executionPaths.get(number) ?? "");
+      const repair = this.repairs.get(number);
       const activeRepair = repair?.progress === progress ? repair : undefined;
       const { issue, references } = issuePauseContext(
-        report.ticket,
+        number,
         progress,
         activeRepair,
       );
-      const done = this.settled.has(report) || final !== undefined;
-      const pullRequest =
-        references.pullRequest ??
-        (report.pullRequest !== null && report.pullRequestUrl !== null
-          ? {
-              number: report.pullRequest,
-              url: report.pullRequestUrl,
-              ...(report.pullRequestTitle
-                ? { title: report.pullRequestTitle }
-                : {}),
-            }
-          : undefined);
-      issues.set(report.ticket, {
+      const cleaning = this.maintenanceCleanup.has(number);
+      const done =
+        final !== undefined ||
+        (report && this.settled.has(report) && !cleaning);
+      const unfinishedCleanup = cleaning ? final?.summary : undefined;
+      const detail = unfinishedCleanup
+        ? (unfinishedCleanup.failure ??
+          "Maintenance cleanup remains incomplete")
+        : report?.detail;
+      issues.set(number, {
         issue,
-        kind: report.kind,
-        phase: done ? "completed" : activeRepair ? "agent" : phaseOf(progress),
-        ...(pullRequest ? { pullRequest } : {}),
+        kind: report?.kind ?? "maintenance",
+        phase: done
+          ? "completed"
+          : cleaning
+            ? "cleanup"
+            : activeRepair
+              ? "agent"
+              : phaseOf(progress),
+        ...(references.pullRequest
+          ? { pullRequest: references.pullRequest }
+          : {}),
         ...(done
           ? {
-              outcome:
-                report.status === "PR ready"
-                  ? "pr_ready"
-                  : report.status === "completed" &&
-                      progress?.result?.outcome === "no_change"
-                    ? "no_change"
-                    : report.status,
-              detail: sanitizePauseText(report.detail),
+              outcome: reportOutcome(report, progress, unfinishedCleanup),
+              ...(detail ? { detail: sanitizePauseText(detail) } : {}),
             }
           : {}),
       });
