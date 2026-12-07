@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AuditLog, type AuditEvent } from "../../src/audit.ts";
-import type { AgentEvent, PlatformAdapter } from "../../src/adapter.ts";
+import type {
+  AgentEvent,
+  CoreNotification,
+  PlatformAdapter,
+  RunStatus,
+} from "../../src/adapter.ts";
 import type {
   ConfirmationStatus,
   TerminalConfirmations,
@@ -23,6 +28,17 @@ await test(
       { ...validConfig, operationRetry: 0 },
     );
     const callbacks = new Map<object, (event: AgentEvent) => void>();
+    const notifications: {
+      notification: CoreNotification;
+      status: RunStatus;
+    }[] = [];
+    let readStatus!: () => RunStatus;
+    Object.assign(fixture.dependencies, {
+      registerRun(read: () => RunStatus) {
+        readStatus = read;
+        return Promise.resolve(() => Promise.resolve());
+      },
+    });
     const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
       fixture.dependencies.adapter,
     );
@@ -30,6 +46,9 @@ await test(
       const base = await factory(...args);
       const adapter: PlatformAdapter = {
         ...base,
+        onCoreNotification(notification) {
+          notifications.push({ notification, status: readStatus() });
+        },
         subscribeSessionEvents(handle, callback) {
           callbacks.set(handle, callback);
           return Promise.resolve(() => {
@@ -67,6 +86,7 @@ await test(
       },
       pause(message: string) {
         assert.match(message, /Issue #51.*inspection unavailable/);
+        assert.doesNotMatch(message, /ghp_secret/);
         issuePaused.resolve();
         return answer.promise;
       },
@@ -79,7 +99,7 @@ await test(
       if (!failed && input.worktree.endsWith("ticket-51")) {
         failed = true;
         await assignmentStarted.promise;
-        throw new Error("inspection unavailable");
+        throw new Error("inspection unavailable ghp_secret");
       }
       return inspect(input);
     };
@@ -135,6 +155,28 @@ await test(
       assert.equal(run!.scope.kind, "run");
       assert.equal(run!.operation, "audit_write");
       assert.equal(run!.state, "queued");
+      assert.equal(notifications.length, 2);
+      for (const { notification, status } of notifications) {
+        assert.equal(notification.type, "pause");
+        assert.equal(notification.runId, status.run.runId);
+        assert.deepEqual(
+          notification.pause,
+          status.pauses.find(
+            ({ pauseId }) => pauseId === notification.pause.pauseId,
+          ),
+        );
+      }
+      assert.deepEqual(
+        notifications.map(
+          ({ notification }) =>
+            notification.type === "pause" && notification.pause,
+        ),
+        [issue, run],
+      );
+      assert.match(
+        issue!.reason.message,
+        /inspection unavailable \[redacted\]/,
+      );
       releaseHandoff.resolve();
       await sessionClosed.promise;
       const checkpoint = await implementationProgress(fixture.directory, 52);
@@ -143,8 +185,10 @@ await test(
       assert.equal(checkpoint.publication, undefined);
       assert.deepEqual(fixture.dispatched, [52]);
       assert.equal(control.pauses.length, 2);
-      await control.respondToPause(control.runId, run!.pauseId, "retry");
       await control.respondToPause(control.runId, issue!.pauseId, "retry");
+      assert.equal(control.pauses[0]?.state, "active");
+      assert.equal(notifications.length, 2, "promotion does not notify");
+      await control.respondToPause(control.runId, run!.pauseId, "retry");
       answer.resolve("q");
       assert.equal((await running).summary.outcome, "succeeded");
       assert.deepEqual([...fixture.dispatched].sort(), [51, 52, 53]);

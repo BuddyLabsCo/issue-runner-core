@@ -12,6 +12,7 @@ import { TerminalOperator } from "./adapters/terminal.ts";
 import { LocalGitWorkspace } from "./adapters/git-workspace.ts";
 import {
   adapterContractVersion,
+  type CoreNotification,
   type PlatformAdapter,
   type RunStatus,
 } from "./adapter.ts";
@@ -24,20 +25,23 @@ import type {
   OperatorIO,
 } from "./run/contracts.ts";
 import type { CliOptions } from "./cli-entry.ts";
-import {
-  runProject,
-  liveRunIdentity,
-  type RunOptions,
-  type RunSummary,
-} from "./run/run.ts";
+import { runProject, liveRunIdentity, type RunSummary } from "./run/run.ts";
 import { RunProgress } from "./run/status.ts";
 import { TerminalConfirmations } from "./run/confirmations.ts";
 import { renderRunReport } from "./run/report.ts";
 import {
   OperatorCancelled,
+  sanitizePauseText,
   serializeOperator,
   supervisedAuditWrite,
 } from "./run/operations.ts";
+
+import {
+  initHelp,
+  parseRunArguments,
+  runHelp,
+  usage,
+} from "./cli-arguments.ts";
 
 export interface CliDependencies extends CliOptions {
   launchDirectory: string;
@@ -97,49 +101,6 @@ export interface CliResult {
   logPath: string | null;
 }
 
-const usage = (
-  commandName: string,
-) => `usage: ${commandName} <command> [options]
-
-Commands:
-  mcp                           Discover live Runs through stdio MCP
-  init --project <project-key>  Create config.yaml and three Project prompts
-  run --project <project-key> (--parent <number> | --issue [<number>] | --document)
-
-Project configuration: <launch directory>/<project-key>/config.yaml
-Edit <project-key>/config.yaml and prompts/ before the first Run.
-Run ${commandName} run --help for scope constraints.`;
-
-const runHelp = (
-  commandName: string,
-) => `usage: ${commandName} run --project <project-key> (--parent <number> | --issue [<number>] | --document)
-
-Exactly one of --parent, --issue, or --document is required.
---issue without a number uses the configured issueList.
---no-auto-merge applies only to --issue <number> or --document, and accepts no value.
---issue runs selected Issues through verified implementation, independent Review,
-and required fixes in their original native conversations.
-Runner owns publication and integration after verification.
---no-auto-merge retains CI-ready unmerged work and exits nonzero.
-
-Example: ${commandName} run --project my-project --parent 42`;
-
-const initHelp = (
-  commandName: string,
-) => `usage: ${commandName} init --project <project-key>
-
-Creates <launch directory>/<project-key>/config.yaml and:
-  prompts/implement.md
-  prompts/review.md
-  prompts/documentation.md
-
-Project keys name one child using letters, digits, dot, underscore, or hyphen.
-Existing destinations are refused. No credentials or plugin are needed.
-Replace repository, checkout, targetBranch, and every
-Agent start/resume command. Edit the three repository-specific prompts.
-Configure the Git identity and access plus gh authentication as a normal user for Runner and Agents.
-Then run ${commandName} run --project <project-key> --parent <number>.`;
-
 function result(
   exitCode: number,
   project = "unknown",
@@ -155,62 +116,6 @@ function result(
       ...(failure ? { failure } : {}),
     },
     logPath: null,
-  };
-}
-
-function parseArguments(argv: string[], commandName: string): RunOptions {
-  const cli = cac(commandName);
-  cli
-    .command("run")
-    .option("--project <project>", "Project key")
-    .option("--parent <ticket>", "Parent Ticket number")
-    .option("--issue [ticket]", "Standalone Issue number")
-    .option("--document", "Documentation Maintenance")
-    .option("--auto-merge", "Merge after CI readiness")
-    .option("--no-auto-merge", "Retain CI-ready work")
-    .action(() => undefined);
-  cli.parse(["node", commandName, ...argv]);
-  const options = cli.options as Record<string, unknown>;
-  if (cli.args.length || typeof options.project !== "string")
-    throw new Error(
-      `usage: ${commandName} run --project <project-key> (--parent <number> | --issue [<number>] | --document)`,
-    );
-  const selectors = [
-    options.parent !== undefined,
-    options.issue !== undefined,
-    options.document === true,
-  ];
-  if (selectors.filter(Boolean).length !== 1)
-    throw new Error(runHelp(commandName));
-  if (argv.includes("--auto-merge") && argv.includes("--no-auto-merge"))
-    throw new Error("auto-merge flags are mutually exclusive");
-  if (typeof options.autoMerge !== "boolean")
-    throw new Error("auto-merge flags do not accept a value");
-  const ticket = (value: unknown): number | undefined => {
-    if (value === undefined || value === true) return undefined;
-    const number = Number(value);
-    if (!Number.isSafeInteger(number) || number <= 0)
-      throw new Error("a positive Parent Ticket or issue number is required");
-    return number;
-  };
-  const parentTicket = ticket(options.parent);
-  const issueTicket = ticket(options.issue);
-  if (selectors[0] && parentTicket === undefined)
-    throw new Error("a Parent Ticket number is required");
-  if (
-    (argv.includes("--auto-merge") || argv.includes("--no-auto-merge")) &&
-    issueTicket === undefined &&
-    !selectors[2]
-  )
-    throw new Error(
-      "auto-merge flags require a value-bearing --issue or --document",
-    );
-  return {
-    project: options.project,
-    selector: selectors[0] ? "parent" : selectors[1] ? "issue" : "document",
-    ...(parentTicket === undefined ? {} : { parentTicket }),
-    ...(issueTicket === undefined ? {} : { issueTicket }),
-    autoMerge: options.autoMerge,
   };
 }
 
@@ -289,6 +194,42 @@ export async function executeRun(
   let finished = false;
   let completeSnapshot: ((summary: RunSummary) => void) | undefined;
   let disposed = false;
+  let abnormal = false;
+  let notificationAudit: AuditLog | undefined;
+  const notify = async (notification: CoreNotification): Promise<void> => {
+    try {
+      if (typeof adapter?.onCoreNotification === "function")
+        await adapter.onCoreNotification(notification);
+    } catch (error) {
+      const message = sanitizePauseText(String(error));
+      // Notification delivery and its diagnostics must not interrupt the workflow.
+      try {
+        dependencies.operator.write(`Core notification failed: ${message}`);
+      } catch {
+        /* Terminal may already be unavailable. */
+      }
+      try {
+        if (logPath)
+          await notificationAudit?.append({
+            timestamp: (dependencies.clock?.now() ?? new Date()).toISOString(),
+            runId: notification.runId,
+            project,
+            parentTicket,
+            phase: "notification",
+            operation: "onCoreNotification",
+            target:
+              notification.type === "process"
+                ? notification.event
+                : notification.type,
+            attempt: 1,
+            result: "failed",
+            error: message,
+          });
+      } catch {
+        /* Never retry notification logging. */
+      }
+    }
+  };
   const dispose = async () => {
     if (disposed || typeof adapter?.dispose !== "function") return;
     disposed = true;
@@ -302,7 +243,7 @@ export async function executeRun(
   };
   try {
     dependencies.signal?.throwIfAborted();
-    const options = parseArguments(argv, dependencies.commandName);
+    const options = parseRunArguments(argv, dependencies.commandName);
     project = options.project;
     parentTicket = options.parentTicket ?? options.issueTicket ?? 0;
     const loaded = await loadProject(dependencies.launchDirectory, project, {
@@ -360,13 +301,13 @@ export async function executeRun(
       throw new Error(
         "Invalid Platform Adapter: required and provided optional methods must be callable",
       );
+    const liveRunId = (runId = randomUUID());
     dependencies.signal?.throwIfAborted();
     const clock = dependencies.clock ?? {
       now: () => new Date(),
       sleep: (ms: number, signal = dependencies.signal) =>
         delay(ms, undefined, signal ? { signal } : {}),
     };
-    const liveRunId = (runId = randomUUID());
     const timestamp = clock.now().toISOString();
     const audit = new AuditLog(
       loaded.directory,
@@ -374,6 +315,7 @@ export async function executeRun(
       parentTicket,
       liveRunId,
     );
+    notificationAudit = audit;
     const controller = new AbortController();
     const signal = AbortSignal.any([
       controller.signal,
@@ -384,6 +326,9 @@ export async function executeRun(
       signal,
       liveRunId,
       () => controller.abort(new OperatorCancelled("operator cancelled")),
+      (pause) => {
+        void notify({ type: "pause", runId: liveRunId, pause });
+      },
     );
     const operator = serializeOperator(
       dependencies.operator,
@@ -429,10 +374,20 @@ export async function executeRun(
       {
         audit,
         progress,
+        batchCompleted: (completedIssues, message) => {
+          void notify({
+            type: "process",
+            runId: liveRunId,
+            event: "batch_completed",
+            completedIssues: [...completedIssues],
+            message,
+          });
+        },
         runId: liveRunId,
         runArguments: [...argv],
         onTargetBranch: (branch) => {
           identity.targetBranch = branch;
+          targetBranch = branch;
         },
         clock,
         operator,
@@ -444,7 +399,6 @@ export async function executeRun(
       },
     );
     summary = runSummary;
-    targetBranch = runSummary.targetBranch;
     const writeFinal = () =>
       audit.append({
         timestamp: clock.now().toISOString(),
@@ -467,12 +421,16 @@ export async function executeRun(
       );
     }
     dependencies.operator.write(renderRunReport(runSummary));
+    confirmations.finish();
+    if (runSummary.outcome !== "cancelled" && !dependencies.signal?.aborted)
+      completeSnapshot(runSummary);
     return {
       exitCode: ["succeeded", "no_work"].includes(runSummary.outcome) ? 0 : 1,
       summary: runSummary,
       logPath: audit.path,
     };
   } catch (error) {
+    abnormal = true;
     const reason = error instanceof Error ? error.message : String(error);
     const cancelled =
       error instanceof OperatorCancelled ||
@@ -486,25 +444,64 @@ export async function executeRun(
       targetBranch,
       failure: reason,
     };
+    summary = failed;
+    try {
+      confirmations?.finish();
+      if (!cancelled) completeSnapshot?.(failed);
+    } catch {
+      /* Abnormal exit may prevent a final snapshot. */
+    }
     dependencies.operator.write(
       logPath
         ? renderRunReport(failed)
-        : `Startup ${cancelled ? "cancelled" : "failed"} (${dependencies.commandName}): ${reason.replace(/\s+/gu, " ").trim()}`,
+        : `Startup ${cancelled ? "cancelled" : "failed"} (${dependencies.commandName}): ${sanitizePauseText(reason).replace(/\s+/gu, " ").trim()}`,
     );
-    summary = failed;
     return { exitCode: 1, summary: failed, logPath };
   } finally {
-    confirmations?.finish();
     finished = true;
     try {
       if (
-        unregister &&
         summary &&
         summary.outcome !== "cancelled" &&
         !dependencies.signal?.aborted
       ) {
-        completeSnapshot?.(summary);
-        await dependencies.waitForExit?.();
+        if (runId) {
+          const notification: CoreNotification =
+            summary.outcome === "failed"
+              ? {
+                  type: "error",
+                  runId,
+                  error: {
+                    code: "RUN_FAILED",
+                    message: sanitizePauseText(
+                      summary.failure ?? "Unknown failure",
+                    ),
+                  },
+                  ...(logPath ? { logPath } : {}),
+                }
+              : {
+                  type: "process",
+                  runId,
+                  event: "run_completed",
+                  message: "Run completed",
+                };
+          const delivery = notify(notification);
+          if (abnormal) {
+            // Only abnormal exit waits for its own error notification, briefly.
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                delivery,
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, 1000);
+                }),
+              ]);
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+        }
+        if (unregister && !abnormal) await dependencies.waitForExit?.();
       }
     } finally {
       await dispose();

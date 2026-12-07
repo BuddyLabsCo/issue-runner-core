@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import type { CoreNotification, RunStatus } from "../../src/adapter.ts";
 import type { CodeHost } from "../../src/run/contracts.ts";
 import { sessionClosures } from "../support/scripted-adapter.ts";
 import { promptAssignment } from "../support/prompt-assignment.ts";
@@ -27,6 +28,25 @@ for (const phase of ["implementation", "integration"] as const) {
       );
       const { codeHost, terminalPlugin } = fixture.dependencies;
       const closeSession = sessionClosures(fixture.dependencies.adapter);
+      const notifications: CoreNotification[] = [];
+      let readStatus!: () => RunStatus;
+      let finalStatus: RunStatus | undefined;
+      Object.assign(fixture.dependencies, {
+        registerRun(read: () => RunStatus) {
+          readStatus = read;
+          return Promise.resolve(() => Promise.resolve());
+        },
+      });
+      const create = fixture.dependencies.adapter.createPlatformAdapter.bind(
+        fixture.dependencies.adapter,
+      );
+      fixture.dependencies.adapter.createPlatformAdapter = async (...args) => ({
+        ...(await create(...args)),
+        onCoreNotification(notification: CoreNotification) {
+          notifications.push(notification);
+          finalStatus = readStatus();
+        },
+      });
       const submit = terminalPlugin.onInput.bind(terminalPlugin);
       const firstFailure = deferred<void>();
       let failedTicket = 51;
@@ -88,6 +108,12 @@ for (const phase of ["implementation", "integration"] as const) {
 
       assert.equal(result.summary.outcome, "failed", JSON.stringify(result));
       assert.equal(result.exitCode, 1);
+      assert.deepEqual(
+        notifications.map(({ type }) => type),
+        ["error"],
+      );
+      assert.equal(finalStatus?.state, "completed");
+      assert.equal(finalStatus?.outcome, "failed");
       assert.match(
         result.summary.failure!,
         /Agent Session unexpectedly closed/u,
