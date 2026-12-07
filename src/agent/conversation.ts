@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -10,7 +10,8 @@ import type {
   SessionHandle,
 } from "../adapter.ts";
 import { readHandoff } from "./handoff.ts";
-import type { Clock } from "../run/contracts.ts";
+import type { Clock, OperatorIO } from "../run/contracts.ts";
+import type { AssignmentSubmission } from "../recovery.ts";
 import { boundedOperation, cancellableOperation } from "../run/operations.ts";
 
 // A single registry covers every Issue and manual takeover in the Run.
@@ -135,7 +136,15 @@ export class NativeConversation {
 
   private readonly adapter: PlatformAdapter;
 
-  constructor(adapter: PlatformAdapter, signal?: AbortSignal) {
+  private readonly operator:
+    Pick<OperatorIO, "advance" | "admissionRevision"> | undefined;
+
+  constructor(
+    adapter: PlatformAdapter,
+    signal?: AbortSignal,
+    operator?: Pick<OperatorIO, "advance" | "admissionRevision">,
+  ) {
+    this.operator = operator;
     this.adapter = adapter;
     this.signal = signal
       ? AbortSignal.any([signal, this.controller.signal])
@@ -281,27 +290,61 @@ export class NativeConversation {
   }
 
   submit(
-    text: string,
-    assignmentId: string,
-    handoffPath: string,
+    message: AssignmentSubmission & { messageId: string },
+    shouldSend?: () => Promise<boolean>,
   ): Promise<void> {
+    let expired = false;
+    let acknowledged = false;
+    const advance = <T>(action: () => Promise<T>) =>
+      this.operator?.advance
+        ? this.operator.advance(action, undefined, this.signal)
+        : action();
     const next = this.queue.then(async () => {
-      this.check();
-      this.activeHandoff = handoffPath;
-      this.recheckPending = false;
-      this.readiness = new AbortController();
-      await this.adapter.sendMessage(this.opened!.handle, {
-        messageId: randomUUID(),
-        assignmentId,
-        text: text.replace(/\r\n?/gu, "\n"),
-      });
+      for (;;) {
+        const revision = await advance(async () => {
+          this.check();
+          if (expired) return undefined;
+          const revision = this.operator?.admissionRevision?.() ?? 0;
+          if (shouldSend && !(await shouldSend())) return undefined;
+          return revision;
+        });
+        if (revision === undefined) return;
+        const sent = await advance(async () => {
+          this.check();
+          if (expired) return true;
+          if (
+            shouldSend &&
+            revision !== (this.operator?.admissionRevision?.() ?? 0)
+          )
+            return false;
+          this.activeHandoff = message.handoffPath;
+          this.recheckPending = false;
+          this.readiness = new AbortController();
+          await this.adapter.sendMessage(this.opened!.handle, {
+            messageId: message.messageId,
+            assignmentId: message.assignmentId,
+            text: message.text,
+          });
+          acknowledged = true;
+          return true;
+        });
+        if (sent) return;
+      }
     });
     this.queue = next.catch(() => undefined);
     return boundedOperation(
       () => next,
       "Agent message delivery is uncertain",
       this.signal,
-    );
+    ).catch(async (error: unknown) => {
+      expired = true;
+      // An acknowledgement already settling in this turn is evidence, even on cancellation.
+      if (this.signal.aborted) {
+        await setImmediate();
+        if (acknowledged) return;
+      }
+      throw error;
+    });
   }
 
   check() {

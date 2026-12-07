@@ -305,6 +305,8 @@ export async function restoreExecution(input: {
             "sessionid",
             "launchPending",
             "assignmentId",
+            "uncertainSubmission",
+            "manualProbe",
             "resume",
             "result",
             "pr_title",
@@ -319,6 +321,22 @@ export async function restoreExecution(input: {
         throw new Error(
           "unable to recover: reserved checkpoint contains Agent or delivery progress",
         );
+      if (restored.manualProbe !== undefined) {
+        const probe = object(restored.manualProbe);
+        if (
+          !restored.result ||
+          !owned(probe.path) ||
+          !path.basename(probe.path).startsWith(`${number}-manual-probe-`) ||
+          !probe.path.endsWith(".json") ||
+          !nonempty(probe.assignmentId) ||
+          !validSubmission(
+            probe.uncertainSubmission,
+            probe.assignmentId,
+            probe.path,
+          )
+        )
+          throw new Error("unable to recover: invalid manual Probe checkpoint");
+      }
       if (restored.result !== undefined) {
         restored.result = parsePRExecution(JSON.stringify(restored.result));
         if (
@@ -410,6 +428,16 @@ function applyCurrentTimeouts(
   }
 }
 
+function validSubmission(pending: unknown, id: unknown, file: unknown) {
+  if (pending === undefined) return true;
+  const saved = object(pending);
+  return (
+    saved.assignmentId === id &&
+    saved.handoffPath === file &&
+    [id, file, saved.messageId, saved.text, saved.error].every(nonempty)
+  );
+}
+
 function validateRetryProgress(progress: ImplementationProgress): void {
   try {
     const stages = [
@@ -429,6 +457,26 @@ function validateRetryProgress(progress: ImplementationProgress): void {
         throw new Error(
           "unable to recover: invalid persisted Assignment identity",
         );
+      for (const [pending, id, file] of [
+        [stage.uncertainSubmission, stage.assignmentId, stage.invocation?.path],
+        [
+          stage.probe?.uncertainSubmission,
+          stage.probe?.assignmentId,
+          stage.probe?.path,
+        ],
+      ] as const) {
+        if (pending === undefined) continue;
+        if (
+          stage.result !== undefined ||
+          !validSubmission(pending, id, file) ||
+          stage.superseded.some((superseded) => superseded === file) ||
+          (pending === stage.uncertainSubmission &&
+            stage.pendingPrompt !== undefined)
+        )
+          throw new Error(
+            "unable to recover: invalid persisted uncertain submission",
+          );
+      }
       for (const key of [
         "corrections",
         "correctionNotBefore",

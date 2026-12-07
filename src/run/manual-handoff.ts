@@ -14,7 +14,11 @@ import {
   nativeSession,
   verifyNativeIdentity,
 } from "../agent/native-identity.ts";
-import type { ImplementationProgress } from "../recovery.ts";
+import {
+  executionCheckpointPath,
+  saveProgress,
+  type ImplementationProgress,
+} from "../recovery.ts";
 import { recoverIssue } from "./execution-recovery.ts";
 import { reportTicket, type TicketReport } from "./report.ts";
 import type { RunSummary } from "./run.ts";
@@ -82,7 +86,16 @@ export async function reopenPrimaryTab(
     return;
   const saved = progress.roles[role];
   const profile = loaded.config.agents[role];
-  const conversation = new NativeConversation(context.manualAdapter);
+  const persist = () =>
+    saveProgress(
+      executionCheckpointPath(
+        loaded.directory,
+        context.inputHash,
+        input.number,
+        input.documentation,
+      ),
+      progress,
+    );
   const audit = (
     result: string,
     error: string | null,
@@ -109,85 +122,166 @@ export async function reopenPrimaryTab(
         )
       : supervisedAuditWrite(write, context.operator, context.signal);
   };
-  try {
-    if (
-      !saved ||
-      !profile ||
-      !isNativeSessionReference(saved.sessionid, progress, context.runId)
-    )
-      throw new Error("Missing native conversation identity");
-    const expected = nativeSession(profile, saved.sessionid);
-    if (saved.resume !== expected.resume)
-      throw new Error("Native conversation identity changed");
-    let identity: unknown = await conversation.open(
-      {
-        cwd: progress.worktree,
-        label: `issue-${input.number} ${role} (manual)`,
-      },
-      profile,
-      saved.sessionid,
+  const alreadyCancelled = context.signal?.aborted;
+  for (;;) {
+    const conversation = new NativeConversation(
+      context.manualAdapter,
+      alreadyCancelled ? undefined : context.signal,
+      alreadyCancelled ? undefined : context.operator,
     );
-    if (identity === undefined) {
-      await conversation.observe((error) =>
-        context.operator.write(
-          `Manual Session subscription retained: ${String(error)}`,
-        ),
-      );
-      const directory = path.join(loaded.directory, "handoffs");
-      await mkdir(directory, { recursive: true });
-      identity = await boundedOperation(
-        () =>
-          probeSession({
-            conversation,
-            issue: input.number,
-            nextPath: async () => {
-              const file = path.join(
-                directory,
-                `${input.number}-manual-probe-${randomUUID()}.json`,
-              );
-              context.retained?.set(file, undefined);
-              await audit("started", null, file);
-              return file;
-            },
-            submit: (action) => action(),
-            waitForHandoffPoll: () =>
-              conversation.waitForHandoffPoll(context.clock),
-            rejected: (file, reason) =>
-              context.operator.write(
-                `Invalid manual Probe: ${reason}; retained handoff=${file}`,
-              ),
-          }),
-        "Manual Session Probe",
-      );
-    }
-    verifyNativeIdentity(identity, saved.sessionid, progress, context.runId);
-    conversation.check();
-    await conversation.unsubscribeEvents();
-    await audit("succeeded", null);
-  } catch (error) {
-    conversation.revoke();
-    const reason = error instanceof Error ? error.message : String(error);
-    context.operator.write(`Unable to reopen ${role} tab: ${reason}`);
+    let opened = false;
     try {
-      await audit("failed", reason);
-    } finally {
-      try {
-        // Never close a handle that did not transfer to this conversation.
-        await conversation.close();
-      } catch (error) {
-        context.operator.write(
-          `Rejected manual Session retained: ${String(error)}`,
+      if (
+        !saved ||
+        !profile ||
+        !isNativeSessionReference(saved.sessionid, progress, context.runId)
+      )
+        throw new Error("Missing native conversation identity");
+      const expected = nativeSession(profile, saved.sessionid);
+      if (saved.resume !== expected.resume)
+        throw new Error("Native conversation identity changed");
+      const verify = (ref: unknown) =>
+        verifyNativeIdentity(ref, saved.sessionid, progress, context.runId);
+      const open = async () => {
+        if (opened) return undefined;
+        const identity = await conversation.open(
+          {
+            cwd: progress.worktree,
+            label: `issue-${input.number} ${role} (manual)`,
+          },
+          profile,
+          saved.sessionid,
         );
-        await audit("failed", String(error));
+        opened = true;
+        if (identity !== undefined) verify(identity);
+        else
+          await conversation.observe((error) =>
+            context.operator.write(
+              `Manual Session subscription retained: ${String(error)}`,
+            ),
+          );
+        return identity;
+      };
+      const retained = progress.manualProbe?.uncertainSubmission
+        ? progress.manualProbe
+        : undefined;
+      if (retained) context.retained?.set(retained.path, undefined);
+      let identity = retained ? undefined : await open();
+      let restoring = retained;
+      while (identity === undefined) {
+        const directory = path.join(loaded.directory, "handoffs");
+        await mkdir(directory, { recursive: true });
+        await probeSession({
+          conversation,
+          operator: context.operator,
+          persist,
+          ...(context.signal ? { decisionSignal: context.signal } : {}),
+          issue: input.number,
+          ...(restoring ? { restored: restoring } : {}),
+          scope: (assignmentId) => ({
+            kind: "issue",
+            issue: {
+              issueNumber: input.number,
+              executionId: progress.execution_id,
+              worktree: progress.worktree,
+              stage: role,
+              nativeSessionReference: saved.sessionid,
+              assignmentId,
+            },
+          }),
+          validateIdentity: verify,
+          prepareRetry: async () => {
+            await open();
+            return true;
+          },
+          next: async (assignmentId) => {
+            await open();
+            const file = path.join(
+              directory,
+              `${input.number}-manual-probe-${randomUUID()}.json`,
+            );
+            progress.manualProbe = { path: file, assignmentId };
+            context.retained?.set(file, undefined);
+            await persist();
+            await audit("started", null, file);
+            return progress.manualProbe;
+          },
+          submit: (action) => action(),
+          waitForHandoffPoll: () =>
+            conversation.waitForHandoffPoll(context.clock),
+          observe: (action) =>
+            boundedOperation(
+              action,
+              "Manual Session Probe",
+              conversation.signal,
+            ),
+          rejected: (file, reason) =>
+            context.operator.write(
+              `Invalid manual Probe: ${reason}; retained handoff=${file}`,
+            ),
+        });
+        if (opened) break;
+        // The retained result proves the old conversation, not ownership of a new live handle.
+        delete progress.manualProbe;
+        await persist();
+        restoring = undefined;
+        identity = await open();
       }
-    }
-    if (!context.signal?.aborted) {
+      if (progress.manualProbe) {
+        delete progress.manualProbe;
+        await persist();
+      }
+      conversation.check();
+      await conversation.unsubscribeEvents();
+      await audit("succeeded", null);
+      return;
+    } catch (error) {
+      conversation.revoke();
+      const reason = error instanceof Error ? error.message : String(error);
+      context.operator.write(`Unable to reopen ${role} tab: ${reason}`);
+      const uncertain = progress.manualProbe?.uncertainSubmission !== undefined;
+      try {
+        await audit("failed", reason);
+      } finally {
+        if (uncertain) {
+          await conversation.revokeAndUnsubscribe((error) =>
+            context.operator.write(
+              `Manual Session subscription retained: ${String(error)}`,
+            ),
+          );
+        } else {
+          try {
+            await conversation.close();
+          } catch (error) {
+            context.operator.write(
+              `Rejected manual Session retained: ${String(error)}`,
+            );
+            await audit("failed", String(error));
+          }
+        }
+      }
+      if (context.signal?.aborted) {
+        if (alreadyCancelled) return;
+        context.signal.throwIfAborted();
+      }
+      if (uncertain) throw error;
       const response = await context.operator.pause(
-        "Manual takeover failed. c to retain the PR and Worktree without takeover, or q to exit Runner. No Session will be reopened automatically.",
+        "Manual takeover failed. Enter to retry takeover, or q to exit Runner retaining the PR and Worktree.",
         context.signal,
         undefined,
         false,
-        { action: "continue", operation: "manual_takeover" },
+        {
+          operation: "manual_takeover",
+          scope: {
+            kind: "issue",
+            issue: {
+              issueNumber: input.number,
+              executionId: progress.execution_id,
+              worktree: progress.worktree,
+            },
+          },
+          allowedActions: ["retry", "cancel"],
+        },
       );
       if (response === "q" || response === null)
         throw new OperatorCancelled("operator cancelled");

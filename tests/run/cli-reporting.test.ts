@@ -1,3 +1,4 @@
+import { sessionClosures } from "../support/scripted-adapter.ts";
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import { renderRunReport } from "../../src/run/report.ts";
 import { promptAssignment } from "../support/prompt-assignment.ts";
@@ -65,10 +66,14 @@ await test("reports keep selection order when native implementations finish in r
 for (const outcome of ["failed", "cancelled"] as const) {
   await test(`${outcome} preserves structured reports, target branch, and retained resources`, async (t) => {
     const fixture = await implementationRun(t);
+    const closeSession =
+      outcome === "failed"
+        ? sessionClosures(fixture.dependencies.adapter)
+        : undefined;
     fixture.state.onTask = async (file) => {
       await writeFile(`${file}.tmp`, "unfinished handoff");
       if (outcome === "cancelled") fixture.controller.abort();
-      else throw new Error("transport failure after assignment");
+      closeSession?.(fixture.state.submissions.at(-1)!.tab);
     };
     const result = await fixture.run();
     assert.equal(result.exitCode, 1);

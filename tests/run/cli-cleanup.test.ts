@@ -1,3 +1,4 @@
+import { sessionClosures } from "../support/scripted-adapter.ts";
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
 import {
@@ -205,10 +206,14 @@ for (const outcome of [
   await test(`${outcome} retains assigned files and Worktree without successful cleanup`, async (t) => {
     const fixture = await integrationRun(t);
     const task = fixture.state.onTask;
+    const closeSession =
+      outcome === "failed"
+        ? sessionClosures(fixture.dependencies.adapter)
+        : undefined;
     fixture.state.onTask = async (file) => {
       await task(file);
       if (outcome === "cancelled") fixture.controller.abort();
-      if (outcome === "failed") throw new Error("prompt transport failed");
+      closeSession?.(fixture.state.submissions.at(-1)!.tab);
     };
     if (outcome === "incomplete")
       fixture.integrationState.onMerge = async () => {

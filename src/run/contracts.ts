@@ -312,6 +312,7 @@ export interface OperatorIO {
     scope?: WorkScope,
     signal?: AbortSignal,
   ): Promise<T>;
+  admissionRevision?(): number;
   pauseScope?: () => WorkScope;
   pauseReferences?: () => Pick<PauseDetails, "pullRequest" | "handoffPath">;
   write(message: string): void;
@@ -326,7 +327,8 @@ export interface OperatorIO {
       operation?: string;
       reason?: string;
       scope?: WorkScope;
-      action?: PauseAction;
+      action?: Exclude<PauseAction, "continue" | "skip">;
+      allowedActions?: readonly PauseAction[];
       references?: Pick<PauseDetails, "pullRequest" | "handoffPath">;
     },
   ): Promise<string | null>;

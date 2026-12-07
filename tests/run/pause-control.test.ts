@@ -135,7 +135,7 @@ await test("an accepted active decision promotes the next prompt and a late answ
     "Enter cannot guess between continue and retry",
   );
   answers[2]!.resolve("r");
-  assert.equal(await second, "");
+  assert.equal(await second, "r");
   const renewed = control.open(details);
   const fresh = control.pauses[0]!.pauseId;
   assert.notEqual(fresh, queued!.pauseId);

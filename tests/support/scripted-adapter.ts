@@ -46,3 +46,24 @@ export function adapterModule(plugin: TestTerminal) {
     },
   };
 }
+
+// Drive an actual Session lifecycle failure rather than an ambiguous message failure.
+export function sessionClosures(
+  module: import("../../src/adapter.ts").PlatformAdapterModule,
+) {
+  const callbacks = new Map<
+    object,
+    (event: import("../../src/adapter.ts").AgentEvent) => void
+  >();
+  const create = module.createPlatformAdapter.bind(module);
+  module.createPlatformAdapter = async (...args) => ({
+    ...(await create(...args)),
+    async subscribeSessionEvents(handle, callback) {
+      callbacks.set(handle, callback);
+      return async () => {
+        callbacks.delete(handle);
+      };
+    },
+  });
+  return (handle: object) => callbacks.get(handle)!({ type: "session_closed" });
+}

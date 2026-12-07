@@ -9,13 +9,13 @@ import type {
   StageProgress,
 } from "../recovery.ts";
 import type { Clock, OperatorIO, Ticket } from "../run/contracts.ts";
-import {
-  OperatorCancelled,
-  TicketSkipped,
-  sanitizePauseText,
-} from "../run/operations.ts";
-import type { PlatformAdapter, Stage } from "../adapter.ts";
+import { sanitizePauseText } from "../run/operations.ts";
+import type { PlatformAdapter, Stage, WorkScope } from "../adapter.ts";
 import { NativeConversation } from "./conversation.ts";
+import {
+  assignmentSubmission,
+  validateAssignmentHandoff,
+} from "./submission.ts";
 import { readHandoff } from "./handoff.ts";
 import { probeReference, probeSession } from "./probe.ts";
 import type { ReadOperation } from "../run/discovery.ts";
@@ -127,7 +127,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
   const profile = loaded.config.agents[repairRole ?? role]!;
   const sessionid = () =>
     repairRole ? stage.sessionid : progress.roles[role]?.sessionid;
-  const conversation = new NativeConversation(input.adapter, signal);
+  const conversation = new NativeConversation(input.adapter, signal, operator);
   const persist = input.persist;
   const assignment = (phase: string) =>
     path.join(
@@ -147,8 +147,8 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
   try {
     let opened = false;
     let expected = sessionid();
-    const saveIdentity = async (ref: unknown) => {
-      const verified = await input.read(
+    const validateIdentity = (ref: unknown) =>
+      input.read(
         "verify_native_identity",
         `ticket:${progress.ticket}:${purpose}`,
         () =>
@@ -157,6 +157,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
           ),
         { retry: "never", gateExemption: "observation" },
       );
+    const saveIdentity = (verified: string) => {
       const identity = nativeSession(profile, verified);
       if (repairRole) {
         stage.sessionid = identity.sessionid;
@@ -164,7 +165,8 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       } else progress.roles[role] = identity;
       delete stage.launchPending;
     };
-    const open = async () => {
+    let identityVerified = false;
+    const openSession = async () => {
       if (opened) return;
       if (expected !== undefined) {
         const saved = repairRole ? stage : progress.roles[role];
@@ -199,32 +201,74 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         throw new Error(`unable to recover: ${reason}`, { cause: error });
       }
       if (identity !== undefined) {
-        await saveIdentity(identity);
+        saveIdentity(await validateIdentity(identity));
+        identityVerified = true;
         await persist();
         await conversation.observe(reportCleanup);
         return;
       }
       await conversation.observe(reportCleanup);
-      if (primaryExecution && !stage.invocation) progress.phase = "probing";
-      // A resumed Session must also prove its identity when the Adapter cannot.
+    };
+    const submit = (action: () => Promise<void>) =>
+      input.submitText ? input.submitText(action) : action();
+    const submissionScope = (assignmentId: string): WorkScope => ({
+      kind: "issue",
+      issue: {
+        issueNumber: progress.ticket,
+        executionId: progress.execution_id,
+        stage: purpose,
+        worktree: input.worktree ?? progress.worktree,
+        assignmentId,
+        ...(sessionid() ? { nativeSessionReference: sessionid()! } : {}),
+      },
+    });
+    const runProbe = async () => {
       const ref = await probeSession({
         conversation,
+        persist,
+        operator,
+        scope: submissionScope,
+        submit,
         issue: progress.ticket,
-        nextPath: async () => {
-          if (stage.probe) stage.superseded.push(stage.probe.path);
-          stage.probe = { path: assignment(`${purpose}-probe`) };
-          await persist();
-          return stage.probe.path;
+        ...(stage.probe?.uncertainSubmission ? { restored: stage.probe } : {}),
+        validateIdentity,
+        prepareRetry: async () => {
+          if (!opened && expected === undefined) return false;
+          await openSession();
+          return true;
         },
-        submit: (action) =>
-          input.submitText ? input.submitText(action) : action(),
+        next: async (id) => {
+          if (!opened) {
+            if (!expected)
+              throw new Error(
+                "unable to recover: missing exact native Session for Probe correction",
+              );
+            await openSession();
+          }
+          if (stage.probe) stage.superseded.push(stage.probe.path);
+          stage.probe = {
+            path: assignment(`${purpose}-probe`),
+            assignmentId: id,
+          };
+          await persist();
+          return stage.probe;
+        },
         waitForHandoffPoll: () => conversation.waitForHandoffPoll(clock),
         rejected: (path, reason) =>
           operator.write(`Invalid Probe: ${reason}; rejected handoff=${path}`),
       });
-      await saveIdentity(ref);
+      saveIdentity(ref);
+      identityVerified = opened;
+      expected = sessionid();
       await persist();
     };
+    const open = async (beforeProbe?: () => Promise<boolean>) => {
+      await openSession();
+      if (identityVerified || (await beforeProbe?.())) return;
+      if (primaryExecution && !stage.invocation) progress.phase = "probing";
+      await runProbe();
+    };
+    if (stage.probe?.uncertainSubmission) await runProbe();
     // Reconcile an already published Probe before opening another Session.
     if (!expected && pendingProbe(stage)) {
       const file = stage.probe!.path;
@@ -256,7 +300,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
             cause: error,
           });
         }
-        await saveIdentity(ref);
+        saveIdentity(await validateIdentity(ref));
         expected = sessionid();
         await persist();
       }
@@ -266,35 +310,50 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     if (!sessionid()) {
       await open();
     }
+    let reconciled: R | undefined;
+    const validateBusiness = () =>
+      validateAssignmentHandoff(
+        conversation,
+        stage.invocation!.path,
+        input.accept,
+      );
+    const recheckBusiness = async () => {
+      if (reconciled !== undefined) return true;
+      const observed = await validateBusiness();
+      if (observed.kind !== "valid") return false;
+      reconciled = observed.result;
+      return true;
+    };
+    const businessSubmission = assignmentSubmission({
+      state: stage,
+      conversation,
+      persist,
+      operator,
+      scope: submissionScope,
+      submit,
+      recheck: recheckBusiness,
+      prepareAttempt: () => {
+        delete stage.pendingPrompt;
+      },
+      prepareRetry: async () => {
+        await open(recheckBusiness);
+        return (
+          reconciled !== undefined ||
+          !input.beforeDispatch ||
+          (await input.beforeDispatch())
+        );
+      },
+    });
     const submitWork = async (text: string) => {
       await open();
-      const pending = stage.pendingPrompt;
-      let allowed = false;
-      try {
-        if (pending !== undefined) {
-          // An interrupted transport attempt must not blindly replay the prompt.
-          delete stage.pendingPrompt;
-          await persist();
-        }
-        const permitted =
-          !input.beforeDispatch || (await input.beforeDispatch());
-        signal?.throwIfAborted();
-        allowed = permitted;
-      } finally {
-        if (!allowed && pending !== undefined) {
-          stage.pendingPrompt = pending;
-          await persist();
-        }
-      }
-      if (!allowed) return false;
+      if (input.beforeDispatch && !(await input.beforeDispatch())) return false;
+      signal?.throwIfAborted();
       conversation.check();
-      const submit = () =>
-        conversation.submit(
-          text,
-          stage.assignmentId ?? stage.invocation!.invocation_id,
-          stage.invocation!.path,
-        );
-      await (input.submitText ? input.submitText(submit) : submit());
+      await businessSubmission.submit({
+        text,
+        assignmentId: stage.assignmentId ?? stage.invocation!.invocation_id,
+        handoffPath: stage.invocation!.path,
+      });
       return true;
     };
     let resumeIfMissing = stage.invocation !== undefined;
@@ -309,57 +368,55 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
     progress.phase = phase;
     await persist();
     show(stage.invocation.path);
+    if (stage.uncertainSubmission) {
+      await businessSubmission.resolve();
+      resumeIfMissing = false;
+    }
     for (;;) {
       signal?.throwIfAborted();
       if (opened) conversation.check();
-      const observed = await conversation.readAssignmentHandoff(
-        stage.invocation.path,
-      );
-      if (opened) conversation.check();
-      if (observed === undefined && stage.pendingPrompt !== undefined) {
+      const observed =
+        reconciled === undefined
+          ? await validateBusiness()
+          : { kind: "valid" as const, result: reconciled };
+      if (observed.kind === "missing" && stage.pendingPrompt !== undefined) {
         if (!(await submitWork(stage.pendingPrompt))) return;
         resumeIfMissing = false;
         continue;
       }
       if (
         resumeIfMissing &&
-        observed === undefined &&
+        observed.kind === "missing" &&
         !(await submitWork(resumeInstructions))
       )
         return;
       resumeIfMissing = false;
-      if (observed !== undefined) {
-        let result;
-        try {
-          result = await input.accept(observed.text);
-          conversation.check();
-        } catch (error) {
-          conversation.check();
-          if (
-            error instanceof OperatorCancelled ||
-            error instanceof TicketSkipped
-          )
-            throw error;
-          const reason = error instanceof Error ? error.message : String(error);
-          conversation.settleAssignment();
-          operator.write(`Invalid ${name} handoff: ${reason}`);
-          stage.superseded.push(stage.invocation.path);
-          stage.invocation = {
-            invocation_id: randomUUID(),
-            path: assignment(purpose),
-          };
-          stage.pendingPrompt = renderPrompt(handoffCorrectionInstructions, {
-            name,
-            reason,
-            path: JSON.stringify(stage.invocation.path),
-          });
-          await persist();
-          show(stage.invocation.path);
-          continue;
-        }
+      if (observed.kind === "invalid") {
+        const reason =
+          observed.error instanceof Error
+            ? observed.error.message
+            : String(observed.error);
+        conversation.settleAssignment();
+        operator.write(`Invalid ${name} handoff: ${reason}`);
+        stage.superseded.push(stage.invocation.path);
+        stage.invocation = {
+          invocation_id: randomUUID(),
+          path: assignment(purpose),
+        };
+        stage.pendingPrompt = renderPrompt(handoffCorrectionInstructions, {
+          name,
+          reason,
+          path: JSON.stringify(stage.invocation.path),
+        });
+        await persist();
+        show(stage.invocation.path);
+        continue;
+      }
+      if (observed.kind === "valid") {
         conversation.revoke();
-        stage.result = result;
+        stage.result = observed.result;
         delete stage.pendingPrompt;
+        delete stage.launchPending;
         progress.phase = completed;
         await persist();
         signal?.throwIfAborted();
@@ -371,7 +428,8 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         }
         return;
       }
-      await conversation.waitForHandoffPoll(clock);
+      if (reconciled === undefined)
+        await conversation.waitForHandoffPoll(clock);
     }
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("unable to recover"))

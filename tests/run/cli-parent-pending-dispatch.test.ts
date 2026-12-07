@@ -195,29 +195,32 @@ await test("a transport attempt is not replayed as a known unsent assignment aft
       );
       throw new Error("transport acknowledgement lost");
     }
-    if (text === "continue") {
-      const current = await implementationProgress(fixture.directory, 51);
-      await publish(current.invocation!.path, {
-        outcome: "no_change",
-        pr_title: "docs: maintain documentation",
-        pr_body: "Maintain documentation.",
-        summary: "No changes needed.",
-        commits: [],
-        findings_file: null,
-      });
-      return;
-    }
+    assert.notEqual(
+      text,
+      "continue",
+      "uncertainty cannot be bypassed by automatic continuation",
+    );
     await submitText(tab, text);
   };
-  assert.equal((await fixture.run()).summary.outcome, "failed");
+  fixture.dependencies.operator.pause = async () => "q";
+  assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const before = await implementationProgress(fixture.directory, 51);
   assert.equal(before.pendingPrompt, undefined);
   const resumedAt = submitted.length;
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.operator.pause = async () => {
+    await publish(before.invocation!.path, {
+      outcome: "no_change",
+      pr_title: "docs: maintain documentation",
+      pr_body: "Maintain documentation.",
+      summary: "No changes needed.",
+      commits: [],
+      findings_file: null,
+    });
+    return "c";
+  };
   assert.equal((await fixture.run()).summary.outcome, "succeeded");
-  assert.deepEqual(submitted.slice(resumedAt), [
-    'any-cli --resume "native-51"',
-    "continue",
-  ]);
+  assert.deepEqual(submitted.slice(resumedAt), []);
   assert.deepEqual(
     (await implementationProgress(fixture.directory, 51)).invocation,
     before.invocation,

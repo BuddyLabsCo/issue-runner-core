@@ -259,8 +259,8 @@ async function executeProject(
           options.signal.throwIfAborted();
           return adapter.resumeSession(options);
         }),
-      sendMessage: (handle, message) =>
-        advance(() => adapter.sendMessage(handle, message)),
+      // NativeConversation admits the final evidence check and transport together.
+      sendMessage: (handle, message) => adapter.sendMessage(handle, message),
       closeSession: (handle) => adapter.closeSession(handle, signal),
       ...(adapter.subscribeSessionEvents
         ? {
