@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import { adapterModule } from "../support/cli-dependencies.ts";
 import assert from "node:assert/strict";
-import { access, appendFile, rm } from "node:fs/promises";
+import { access, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { executeCli } from "../../src/cli.ts";
@@ -72,10 +72,6 @@ await test("a command version upgrade resumes only the saved role with unchanged
       },
     },
   });
-  await appendFile(
-    path.join(fixture.directory, "config.yaml"),
-    "\nterminalPlugins: { fake: { enhancement: not-installed } }\n",
-  );
   fixture.state.onTask = async () => {
     /* Leave the invocation unfinished. */
   };

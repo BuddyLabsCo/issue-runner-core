@@ -10,7 +10,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { LocalGitWorkspace } from "../../src/adapters/git-workspace.ts";
 import { executeCli } from "../../src/cli.ts";
-import type { CreateTabOptions } from "../../src/terminal.ts";
+import type { CreateTabOptions } from "../support/cli-dependencies.ts";
 import { child, parentRun } from "../support/parent-run.ts";
 import {
   committed,

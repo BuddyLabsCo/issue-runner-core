@@ -52,7 +52,7 @@ await test("portable dependencies and adapter wiring remain allowed", async () =
   for (const source of [
     'export { join } from "node:path";',
     'export { readFile } from "node:fs/promises";',
-    'export { terminalContractVersion } from "issue-runner-core/terminal";',
+    'export { adapterContractVersion } from "issue-runner-core/adapter";',
   ]) {
     assert.deepEqual(await diagnostics(source, "src/run/check.ts"), []);
   }

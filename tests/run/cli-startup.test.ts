@@ -10,7 +10,7 @@ import { executeCli } from "../../src/cli.ts";
 import { createCliDependencies } from "../support/cli-dependencies.ts";
 import { createProject, validConfig } from "../support/cli-project.ts";
 
-await test("help and version need no Project, credentials, plugin, or delivery resources", async (t) => {
+await test("help and version need no Project, credentials, Run Adapter, or delivery resources", async (t) => {
   const launchDirectory = await mkdtemp(path.join(tmpdir(), "core-startup "));
   t.after(() => rm(launchDirectory, { recursive: true, force: true }));
   for (const argv of [

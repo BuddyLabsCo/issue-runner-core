@@ -20,8 +20,8 @@
     "noEmitOnError": true,
     "paths": {
       "issue-runner-core/adapter": ["./src/adapter.ts"],
-      "issue-runner-core/terminal": ["./src/terminal.ts"],
-      "issue-runner-core/cli": ["./src/cli-entry.ts"]
+      "issue-runner-core/cli": ["./src/cli-entry.ts"],
+      "issue-runner-core/mcp": ["./src/adapters/mcp.ts"]
     }
   },
   "include": ["src/**/*", "tests/**/*", "scripts/**/*", "eslint.config.mjs"],
