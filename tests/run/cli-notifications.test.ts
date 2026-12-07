@@ -9,45 +9,21 @@ import {
   documentationNoChange,
 } from "../support/batch-documentation-run.ts";
 import { deferred, publish } from "../support/implementation-run.ts";
-import { sessionClosures } from "../support/scripted-adapter.ts";
+import {
+  observeNotifications,
+  sessionClosures,
+} from "../support/scripted-adapter.ts";
 import { child, parentDeliveryRun, parentRun } from "../support/parent-run.ts";
-import type { CoreNotification, RunStatus } from "../../src/adapter.ts";
 import type { CliDependencies } from "../../src/cli.ts";
-import type { AuditEvent } from "../../src/audit.ts";
+import { AuditLog, type AuditEvent } from "../../src/audit.ts";
 import type { BatchProgress } from "../../src/recovery.ts";
 import { RunFault } from "../../src/run/operations.ts";
 import { validConfig } from "../support/cli-project.ts";
 
-function observe(
-  deps: CliDependencies,
-  deliver?: (notification: CoreNotification) => void | Promise<void>,
-) {
-  let read: (() => RunStatus) | undefined;
-  const events: {
-    notification: CoreNotification;
-    status: RunStatus | undefined;
-  }[] = [];
-  deps.registerRun = async (getRun) => {
-    read = getRun;
-    return async () => {
-      read = undefined;
-    };
-  };
-  const create = deps.adapter.createPlatformAdapter.bind(deps.adapter);
-  deps.adapter.createPlatformAdapter = async (...args) => ({
-    ...(await create(...args)),
-    onCoreNotification(notification) {
-      events.push({ notification, status: read?.() });
-      return deliver?.(notification);
-    },
-  });
-  return events;
-}
-
 await test("no work publishes final status before notifying and waiting for exit", async (t) => {
   const fixture = await parentRun(t, []);
   const deps: CliDependencies = fixture.dependencies;
-  const events = observe(deps);
+  const events = observeNotifications(deps);
   deps.waitForExit = async () => {
     assert.equal(events.length, 1);
     assert.equal(events[0]?.status?.state, "completed");
@@ -87,13 +63,16 @@ for (const failMaintenance of [false, true]) {
       closed++;
     };
     let closedAtFinal = 0;
-    const events = observe(fixture.dependencies, (notification) => {
-      if (
-        notification.type === "process" &&
-        notification.event === "run_completed"
-      )
-        closedAtFinal = closed;
-    });
+    const events = observeNotifications(
+      fixture.dependencies,
+      (notification) => {
+        if (
+          notification.type === "process" &&
+          notification.event === "run_completed"
+        )
+          closedAtFinal = closed;
+      },
+    );
     fixture.state.onDocument = async (file) => {
       assert.deepEqual(
         events.map(
@@ -171,7 +150,8 @@ for (const failMaintenance of [false, true]) {
   });
 }
 
-for (const mode of ["absent", "throw", "reject", "pending"] as const) {
+const modes = ["absent", "throw", "reject", "opaque", "pending"] as const;
+for (const mode of modes) {
   await test(
     `notification delivery (${mode}) does not stop or replay workflow or delay normal exit`,
     { timeout: 5000 },
@@ -180,23 +160,57 @@ for (const mode of ["absent", "throw", "reject", "pending"] as const) {
         ...validConfig,
         maxBatchSize: 1,
       });
+      const deps: CliDependencies = fixture.dependencies;
+      const targets = ["batch_completed", "batch_completed", "run_completed"];
+      const errors =
+        mode === "absent" || mode === "pending"
+          ? []
+          : targets.map((_, index) =>
+              mode === "opaque"
+                ? "Unprintable diagnostic"
+                : `Error: delivery ${index + 1} offline token=[redacted]`,
+            );
+      if (errors.length) {
+        const writes: Promise<void>[] = [];
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoke the original with its instance.
+        const append = AuditLog.prototype.append;
+        t.mock.method(
+          AuditLog.prototype,
+          "append",
+          function (this: AuditLog, event: AuditEvent) {
+            const write = append.call(this, event);
+            if (event.operation === "onCoreNotification") writes.push(write);
+            return write;
+          },
+        );
+        deps.waitForExit = async () => {
+          await setImmediate();
+          await Promise.all(writes);
+        };
+      }
       const delivery = new Promise<void>(() => {
         /* Simulate an unsettled delivery. */
       });
+      let sequence = 0;
       const events =
         mode === "absent"
           ? []
-          : observe(fixture.dependencies, () => {
-              if (mode === "throw")
-                throw new Error("delivery offline token=secret");
-              if (mode === "reject")
-                return Promise.reject(
-                  new Error("delivery offline token=secret"),
+          : observeNotifications(fixture.dependencies, () => {
+              if (mode === "throw" || mode === "reject") {
+                const failure = new Error(
+                  `delivery ${++sequence} offline token=secret`,
                 );
+                if (mode === "throw") throw failure;
+                return Promise.reject(failure);
+              }
+              if (mode === "opaque")
+                // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- An Adapter can reject with any JavaScript value.
+                return Promise.reject(Object.create(null));
               return delivery;
             });
       const result = await fixture.run();
       assert.equal(result.exitCode, 0);
+      assert.equal(result.summary.outcome, "succeeded");
       assert.deepEqual(fixture.dispatched, [51, 52]);
       assert.deepEqual(fixture.closures, [51, 52, 48]);
       if (mode !== "absent") {
@@ -215,25 +229,35 @@ for (const mode of ["absent", "throw", "reject", "pending"] as const) {
       const diagnostics = fixture.dependencies.messages.filter((message) =>
         message.includes("Core notification failed"),
       );
-      assert.equal(
-        diagnostics.length,
-        mode === "throw" || mode === "reject" ? 3 : 0,
+      assert.deepEqual(
+        diagnostics,
+        errors.map((error) => `Core notification failed: ${error}`),
       );
-      assert.ok(
-        diagnostics.every((message) => message.includes("token=[redacted]")),
-      );
-      if (diagnostics.length) {
+      if (errors.length) {
         const audit = (await readFile(result.logPath!, "utf8"))
           .trim()
           .split("\n")
           .map((line) => JSON.parse(line) as AuditEvent);
-        assert.ok(
-          audit.some(
-            (event) =>
-              event.operation === "onCoreNotification" &&
-              event.result === "failed" &&
-              event.error?.includes("token=[redacted]"),
-          ),
+        assert.deepEqual(
+          audit
+            .filter(({ operation }) => operation === "onCoreNotification")
+            .map(({ target, attempt, result, error }) => ({
+              target,
+              attempt,
+              result,
+              error,
+            }))
+            .sort(
+              (a, b) =>
+                a.target.localeCompare(b.target) ||
+                (a.error ?? "").localeCompare(b.error ?? ""),
+            ),
+          targets.map((target, index) => ({
+            target,
+            attempt: 1,
+            result: "failed",
+            error: errors[index],
+          })),
         );
       }
       assert.deepEqual(fixture.dependencies.pauses, []);
@@ -243,7 +267,7 @@ for (const mode of ["absent", "throw", "reject", "pending"] as const) {
 
 await test("a transient failure followed by successful retry emits only Run completion", async (t) => {
   const fixture = await parentRun(t, []);
-  const events = observe(fixture.dependencies);
+  const events = observeNotifications(fixture.dependencies);
   let reads = 0;
   const getParent = fixture.dependencies.tracker.getParent.bind(
     fixture.dependencies.tracker,
@@ -265,7 +289,7 @@ await test("a transient failure followed by successful retry emits only Run comp
 
 await test("an explicit cancel from a Pause emits no final notification", async (t) => {
   const fixture = await parentRun(t, []);
-  const events = observe(fixture.dependencies);
+  const events = observeNotifications(fixture.dependencies);
   fixture.dependencies.tracker.getParent = async () => {
     throw new Error("unavailable");
   };
@@ -284,7 +308,7 @@ for (const prReady of [false, true]) {
     const fixture = await parentDeliveryRun(t, [
       child(51, prReady ? {} : { labels: [] }),
     ]);
-    const events = observe(fixture.dependencies);
+    const events = observeNotifications(fixture.dependencies);
     const result = await fixture.run(
       prReady ? ["--issue", "51", "--no-auto-merge"] : ["--parent", "48"],
     );
@@ -310,7 +334,7 @@ for (const prReady of [false, true]) {
 await test("a failed Run publishes one sanitized error before waiting for exit", async (t) => {
   const fixture = await parentRun(t, []);
   const deps: CliDependencies = fixture.dependencies;
-  const events = observe(deps);
+  const events = observeNotifications(deps);
   fixture.dependencies.tracker.getParent = async () => {
     throw new RunFault("unavailable ghp_secret");
   };
@@ -346,7 +370,7 @@ await test("a failed Run publishes one sanitized error before waiting for exit",
 await test("abnormal exit before Adapter initialization is a CLI diagnostic only", async (t) => {
   const fixture = await parentRun(t, []);
   const deps: CliDependencies = fixture.dependencies;
-  const events = observe(deps);
+  const events = observeNotifications(deps);
   deps.adapter.createPlatformAdapter = async () => {
     throw new Error("adapter unavailable token=secret");
   };
@@ -368,7 +392,7 @@ await test(
     const deps: CliDependencies = fixture.dependencies;
     const errorStarted = deferred<void>();
     const errorDelivered = deferred<void>();
-    const events = observe(deps, (notification) => {
+    const events = observeNotifications(deps, (notification) => {
       if (notification.type === "error") {
         errorStarted.resolve();
         return errorDelivered.promise;
@@ -427,7 +451,7 @@ await test("an initialized Adapter receives a bounded error even if Run registra
   const deps: CliDependencies = fixture.dependencies;
   const errorStarted = deferred<void>();
   const delivered = deferred<void>();
-  const events = observe(deps, () => {
+  const events = observeNotifications(deps, () => {
     errorStarted.resolve();
     return delivered.promise;
   });
@@ -462,7 +486,7 @@ for (const documentation of [false, true]) {
     const fixture = documentation
       ? await batchDocumentationRun(t, [])
       : await parentDeliveryRun(t, [child(51)]);
-    const events = observe(fixture.dependencies);
+    const events = observeNotifications(fixture.dependencies);
     const result = await fixture.run(
       documentation ? ["--document"] : ["--issue", "51"],
     );

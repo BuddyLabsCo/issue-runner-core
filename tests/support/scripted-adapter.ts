@@ -1,5 +1,33 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import type { TestTerminal } from "./cli-dependencies.ts";
+import type { CoreNotification, RunStatus } from "../../src/adapter.ts";
+import type { CliDependencies } from "../../src/cli.ts";
+
+export function observeNotifications(
+  deps: CliDependencies,
+  deliver?: (notification: CoreNotification) => void | Promise<void>,
+) {
+  let read: (() => RunStatus) | undefined;
+  const events: {
+    notification: CoreNotification;
+    status: RunStatus | undefined;
+  }[] = [];
+  deps.registerRun = async (getRun) => {
+    read = getRun;
+    return async () => {
+      read = undefined;
+    };
+  };
+  const create = deps.adapter.createPlatformAdapter.bind(deps.adapter);
+  deps.adapter.createPlatformAdapter = async (...args) => ({
+    ...(await create(...args)),
+    onCoreNotification(notification) {
+      events.push({ notification, status: read?.() });
+      return deliver?.(notification);
+    },
+  });
+  return events;
+}
 
 export function adapterModule(plugin: TestTerminal) {
   const calls: unknown[][] = [];

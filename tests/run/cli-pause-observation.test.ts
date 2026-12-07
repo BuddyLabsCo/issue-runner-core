@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AuditLog, type AuditEvent } from "../../src/audit.ts";
-import type {
-  AgentEvent,
-  CoreNotification,
-  PlatformAdapter,
-  RunStatus,
-} from "../../src/adapter.ts";
+import type { AgentEvent, PlatformAdapter } from "../../src/adapter.ts";
 import type {
   ConfirmationStatus,
   TerminalConfirmations,
@@ -17,6 +12,7 @@ import {
   implementationProgress,
 } from "../support/implementation-run.ts";
 import { child, parentDeliveryRun } from "../support/parent-run.ts";
+import { observeNotifications } from "../support/scripted-adapter.ts";
 
 await test(
   "a queued Run Pause permits in-flight Handoff acceptance, persistence and Session cleanup",
@@ -28,17 +24,6 @@ await test(
       { ...validConfig, operationRetry: 0 },
     );
     const callbacks = new Map<object, (event: AgentEvent) => void>();
-    const notifications: {
-      notification: CoreNotification;
-      status: RunStatus;
-    }[] = [];
-    let readStatus!: () => RunStatus;
-    Object.assign(fixture.dependencies, {
-      registerRun(read: () => RunStatus) {
-        readStatus = read;
-        return Promise.resolve(() => Promise.resolve());
-      },
-    });
     const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
       fixture.dependencies.adapter,
     );
@@ -46,9 +31,6 @@ await test(
       const base = await factory(...args);
       const adapter: PlatformAdapter = {
         ...base,
-        onCoreNotification(notification) {
-          notifications.push({ notification, status: readStatus() });
-        },
         subscribeSessionEvents(handle, callback) {
           callbacks.set(handle, callback);
           return Promise.resolve(() => {
@@ -68,6 +50,7 @@ await test(
       };
       return adapter;
     };
+    const notifications = observeNotifications(fixture.dependencies);
     const assignmentStarted = deferred<void>();
     const issuePaused = deferred<void>();
     const runQueued = deferred<void>();
@@ -158,6 +141,7 @@ await test(
       assert.equal(notifications.length, 2);
       for (const { notification, status } of notifications) {
         assert.equal(notification.type, "pause");
+        assert.ok(status);
         assert.equal(notification.runId, status.run.runId);
         assert.deepEqual(
           notification.pause,

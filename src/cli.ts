@@ -201,7 +201,7 @@ export async function executeRun(
       if (typeof adapter?.onCoreNotification === "function")
         await adapter.onCoreNotification(notification);
     } catch (error) {
-      const message = sanitizePauseText(String(error));
+      const message = sanitizePauseText(error);
       // Notification delivery and its diagnostics must not interrupt the workflow.
       try {
         dependencies.operator.write(`Core notification failed: ${message}`);
