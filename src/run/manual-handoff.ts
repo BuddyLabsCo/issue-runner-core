@@ -4,11 +4,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { NativeConversation } from "../agent/conversation.ts";
 import { probeSession } from "../agent/probe.ts";
-import {
-  boundedOperation,
-  OperatorCancelled,
-  supervisedAuditWrite,
-} from "./operations.ts";
+import { OperatorCancelled, supervisedAuditWrite } from "./operations.ts";
 import {
   isNativeSessionReference,
   nativeSession,
@@ -193,27 +189,22 @@ export async function reopenPrimaryTab(
             await open();
             return true;
           },
-          next: async (assignmentId, previous) => {
-            await open();
+          next: (assignmentId, previous) => {
             const file = path.join(
               directory,
               `${input.number}-manual-probe-${randomUUID()}.json`,
             );
-            progress.manualProbe = { ...previous, path: file, assignmentId };
+            progress.manualProbe = Object.assign(previous ?? {}, {
+              path: file,
+              assignmentId,
+            });
             context.retained?.set(file, undefined);
-            await persist();
-            await audit("started", null, file);
             return progress.manualProbe;
           },
+          allocated: (file) => audit("started", null, file),
           submit: (action) => action(),
           waitForHandoffPoll: () =>
             conversation.waitForHandoffPoll(context.clock),
-          observe: (action) =>
-            boundedOperation(
-              action,
-              "Manual Session Probe",
-              conversation.signal,
-            ),
           rejected: (file, reason) =>
             context.operator.write(
               `Invalid manual Probe: ${reason}; retained handoff=${file}`,

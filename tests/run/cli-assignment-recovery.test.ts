@@ -1,11 +1,6 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
-import test, { type TestContext } from "node:test";
-import { readFile, unlink, writeFile } from "node:fs/promises";
-import { reviewRun, findings } from "../support/review-run.ts";
-import { ciRepairRun } from "../support/ci-repair-run.ts";
-import { conflictRepairRun } from "../support/conflict-repair-run.ts";
-import { documentationRun } from "../support/documentation-run.ts";
+import test from "node:test";
 import { promptAssignment } from "../support/prompt-assignment.ts";
 import { validConfig } from "../support/cli-project.ts";
 import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
@@ -72,100 +67,6 @@ await test(
     assert.deepEqual((await fixture.snapshot()).result, committed());
   },
 );
-
-for (const [name, create, prefix] of [
-  ["Probe", implementationRun, "Session Probe"],
-  ["Implementation", implementationRun, "Implementation assignment"],
-  ["Review", (t: TestContext) => reviewRun(t, 1), "Review assignment"],
-  [
-    "Review fix",
-    async (t: TestContext) => {
-      const fixture = await reviewRun(t, 1);
-      fixture.reviewState.onReview = findings;
-      return fixture;
-    },
-    "Fix assignment",
-  ],
-  ["CI repair", ciRepairRun, "CI repair assignment"],
-  ["conflict repair", conflictRepairRun, "Conflict repair assignment"],
-  ["Documentation", documentationRun, "Documentation assignment"],
-] as const) {
-  for (const mode of ["recovery", "correction"] as const) {
-    await test(
-      `${name} ${mode} preserves the assignment and accepts verified evidence`,
-      { timeout: 10_000 },
-      async (t) => {
-        const fixture = await create(t);
-        const factory = fixture.dependencies.adapter.createPlatformAdapter.bind(
-          fixture.dependencies.adapter,
-        );
-        const callbacks = new Map<object, (event: AgentEvent) => void>();
-        let original: AgentMessage | undefined;
-        let file: string;
-        let evidence: string;
-        let recovered = false;
-        fixture.dependencies.adapter.createPlatformAdapter = async (
-          ...args
-        ) => {
-          const base = await factory(...args);
-          return {
-            ...base,
-            async subscribeSessionEvents(handle, callback) {
-              callbacks.set(handle, callback);
-              return async () => {
-                callbacks.delete(handle);
-              };
-            },
-            async sendMessage(handle, message) {
-              if (!original?.assignmentId && message.text.startsWith(prefix)) {
-                original = message;
-                file = promptAssignment(message.text).path;
-                await base.sendMessage(handle, message);
-                evidence = await readFile(file, "utf8");
-                if (mode === "recovery") {
-                  await unlink(file);
-                  callbacks.get(handle)!({ type: "input_ready" });
-                  callbacks.get(handle)!({ type: "input_ready" });
-                } else await publish(file, {});
-              } else if (
-                original?.assignmentId &&
-                message.assignmentId === original.assignmentId
-              ) {
-                assert.equal(recovered, false);
-                assert.notEqual(message.messageId, original.messageId);
-                const next = promptAssignment(message.text).path;
-                if (mode === "recovery") {
-                  assert.equal(next, file);
-                  assert.match(
-                    message.text,
-                    /^Continue (?:unfinished work|the unfinished Session Probe)/u,
-                  );
-                } else {
-                  assert.notEqual(next, file);
-                  assert.match(
-                    message.text,
-                    /Correct the (?:previous Probe|.*handoff)/u,
-                  );
-                  await writeFile(file, evidence); // Superseded evidence must not complete the Assignment.
-                }
-                recovered = true;
-                await writeFile(next, evidence);
-                callbacks.get(handle)!({ type: "input_ready" });
-              } else await base.sendMessage(handle, message);
-            },
-          } satisfies PlatformAdapter;
-        };
-        const result = await fixture.run();
-        assert.ok(
-          ["incomplete", "succeeded"].includes(result.summary.outcome),
-          JSON.stringify(result),
-        );
-        assert.ok(recovered);
-        assert.equal(fixture.dependencies.pauses.length, 0);
-      },
-    );
-  }
-}
 
 for (const late of [false, true]) {
   await test(

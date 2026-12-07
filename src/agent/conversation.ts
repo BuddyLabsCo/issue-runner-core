@@ -293,11 +293,17 @@ export class NativeConversation {
   }
 
   submit(
-    message: AssignmentSubmission & { messageId: string },
+    message:
+      | (AssignmentSubmission & { messageId: string })
+      | (() => Promise<AssignmentSubmission & { messageId: string }>),
     shouldSend?: () => Promise<boolean>,
   ): Promise<boolean> {
     let expired = false;
     let acknowledged = false;
+    let startDelivery!: () => void;
+    const deliveryStarted = new Promise<void>((resolve) => {
+      startDelivery = resolve;
+    });
     const advance = <T>(action: () => Promise<T>) =>
       this.operator?.advance
         ? this.operator.advance(action, undefined, this.signal)
@@ -320,17 +326,26 @@ export class NativeConversation {
             revision !== (this.operator?.admissionRevision?.() ?? 0)
           )
             return false;
-          this.activeHandoff = message.handoffPath;
-          this.ready = false;
-          this.recheckPending = false;
-          this.readiness = new AbortController();
-          await this.adapter.sendMessage(this.opened!.handle, {
-            messageId: message.messageId,
-            assignmentId: message.assignmentId,
-            text: message.text,
-          });
-          acknowledged = true;
-          return true;
+          const prepared =
+            typeof message === "function" ? await message() : message;
+          // A persisted intent may have opened an operator Pause. Re-admit before I/O.
+          const deliver = async () => {
+            this.check();
+            if (expired) return true;
+            this.activeHandoff = prepared.handoffPath;
+            this.ready = false;
+            this.recheckPending = false;
+            this.readiness = new AbortController();
+            startDelivery();
+            await this.adapter.sendMessage(this.opened!.handle, {
+              messageId: prepared.messageId,
+              assignmentId: prepared.assignmentId,
+              text: prepared.text,
+            });
+            acknowledged = true;
+            return true;
+          };
+          return typeof message === "function" ? advance(deliver) : deliver();
         });
         if (sent) return acknowledged;
       }
@@ -339,11 +354,18 @@ export class NativeConversation {
       () => undefined,
       () => undefined,
     );
-    return boundedOperation(
-      () => next,
-      "Agent message delivery is uncertain",
-      this.signal,
-    ).catch(async (error: unknown) => {
+    const bound = () =>
+      boundedOperation(
+        () => next,
+        "Agent message delivery is uncertain",
+        this.signal,
+      );
+    // Deferred intent waits for admission and persistence without an I/O deadline.
+    const outcome =
+      typeof message === "function"
+        ? Promise.race([next, deliveryStarted.then(bound)])
+        : bound();
+    return outcome.catch(async (error: unknown) => {
       expired = true;
       // An acknowledgement already settling in this turn is evidence, even on cancellation.
       if (this.signal.aborted) {

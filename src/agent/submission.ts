@@ -3,6 +3,7 @@ import type {
   AssignmentSubmission,
   SubmissionProgress,
   FollowupKind,
+  UncertainSubmission,
 } from "../recovery.ts";
 import type { WorkScope } from "../adapter.ts";
 import type { OperatorIO } from "../run/contracts.ts";
@@ -25,45 +26,52 @@ export function assignmentSubmission(input: {
   recheck: () => Promise<boolean>;
   prepareRetry: () => Promise<boolean>;
   prepareAttempt?: () => void;
+  afterIntent?: () => Promise<void>;
   decisionSignal?: AbortSignal;
 }) {
   const { state, conversation, persist, operator } = input;
   const send = async (
-    message: AssignmentSubmission,
-    recheck: boolean | (() => Promise<boolean>) = false,
-    onSkipped?: () => void,
+    message: AssignmentSubmission | (() => AssignmentSubmission),
+    shouldSend?: () => Promise<boolean>,
   ) => {
     conversation.check();
     let uncertain = false;
     try {
       await input.submit(async () => {
-        input.prepareAttempt?.();
-        const attempt = {
-          ...message,
-          messageId: randomUUID(),
-          error: "Submission acknowledgement not recorded",
+        let attempt: UncertainSubmission | undefined;
+        let recorded = false;
+        const record = async (value: AssignmentSubmission) => {
+          input.prepareAttempt?.();
+          attempt = {
+            ...value,
+            text: value.text.replace(/\r\n?/gu, "\n"),
+            messageId: randomUUID(),
+            error: "Submission acknowledgement not recorded",
+          };
+          state.uncertainSubmission = attempt;
+          await persist();
+          recorded = true;
+          await input.afterIntent?.();
+          return attempt;
         };
-        state.uncertainSubmission = attempt;
-        await persist();
         try {
-          const sent = await conversation.submit(
-            attempt,
-            recheck
-              ? async () =>
-                  !(await (
-                    typeof recheck === "function" ? recheck : input.recheck
-                  )())
-              : undefined,
+          await conversation.submit(
+            typeof message === "function"
+              ? () => record(message())
+              : await record(message),
+            shouldSend,
           );
-          if (!sent) onSkipped?.();
         } catch (error) {
+          if (!recorded || !attempt) throw error;
           attempt.error = sanitizePauseText(String(error));
           await persist();
           uncertain = true;
           throw error;
         }
-        delete state.uncertainSubmission;
-        await persist();
+        if (recorded) {
+          delete state.uncertainSubmission;
+          await persist();
+        }
       });
     } catch (error) {
       conversation.check();
@@ -112,35 +120,100 @@ export function assignmentSubmission(input: {
         return;
       }
       const { text, assignmentId, handoffPath } = pending;
-      await send({ text, assignmentId, handoffPath }, true);
+      await send(
+        { text, assignmentId, handoffPath },
+        async () => !(await input.recheck()),
+      );
     }
   };
   return {
     resolve,
-    async submit(
-      message: AssignmentSubmission,
-      recheck: boolean | (() => Promise<boolean>) = false,
-      onSkipped?: () => void,
-    ) {
+    async submit(message: AssignmentSubmission, recheck = false) {
       await send(
-        { ...message, text: message.text.replace(/\r\n?/gu, "\n") },
-        recheck,
-        onSkipped,
+        message,
+        recheck ? async () => !(await input.recheck()) : undefined,
       );
       await resolve();
     },
+    async followup<R>(options: {
+      kind: FollowupKind;
+      limit: number;
+      assignmentId: string;
+      file: string;
+      observe: () => Promise<HandoffObservation<R>>;
+      message: (reason?: string) => AssignmentSubmission;
+    }): Promise<boolean> {
+      const { kind, limit, assignmentId, file, observe } = options;
+      const budget = (state.budget ??= { recovery: 0, correction: 0 });
+      let reason: string | undefined;
+      const required = async () => {
+        const observed = await observe();
+        if (kind === "recovery") return observed.kind === "missing";
+        if (observed.kind !== "invalid") return false;
+        reason =
+          observed.error instanceof Error
+            ? observed.error.message
+            : String(observed.error);
+        return true;
+      };
+      if (!budget.exhausted && !(await required())) return true;
+      const exhausted = budget.exhausted === kind || budget[kind] >= limit;
+      if (exhausted) {
+        budget.exhausted = kind;
+        await persist();
+        input.decisionSignal?.throwIfAborted();
+        await pauseForOperator(
+          operator,
+          `Agent Handoff ${kind} budget exhausted (limit ${limit}). Retry the ${kind} after checking the Handoff.`,
+          conversation.signal,
+          true,
+          {
+            operation:
+              kind === "recovery" ? "agent_recovery" : "handoff_correction",
+            scope: input.scope(assignmentId),
+            references: { ...operator.pauseReferences?.(), handoffPath: file },
+          },
+        );
+      }
+      const reset = async () => {
+        if (exhausted) {
+          budget[kind] = 0;
+          delete budget.exhausted;
+          await persist();
+        }
+      };
+      if (!(await required())) {
+        await reset();
+        return true;
+      }
+      if (!(await input.prepareRetry())) return false;
+      let charged = false;
+      await send(() => {
+        // Admission has reconciled the old path; publish the transition and intent together.
+        if (exhausted) budget[kind] = 0;
+        delete budget.exhausted;
+        budget[kind]++;
+        charged = true;
+        if (kind === "correction") conversation.settleAssignment();
+        return options.message(reason);
+      }, required);
+      if (!charged) await reset();
+      await resolve();
+      return true;
+    },
   };
 }
+
+type HandoffObservation<R> =
+  | { kind: "missing" }
+  | { kind: "invalid"; error: unknown }
+  | { kind: "valid"; result: R };
 
 export async function validateAssignmentHandoff<R>(
   conversation: NativeConversation,
   file: string,
   accept: (text: string) => R | Promise<R>,
-): Promise<
-  | { kind: "missing" }
-  | { kind: "invalid"; error: unknown }
-  | { kind: "valid"; result: R }
-> {
+): Promise<HandoffObservation<R>> {
   const observed = await conversation.readAssignmentHandoff(file);
   conversation.check();
   if (!observed) return { kind: "missing" };
@@ -154,58 +227,6 @@ export async function validateAssignmentHandoff<R>(
       throw error;
     return { kind: "invalid", error };
   }
-}
-
-export async function authorizeFollowup(input: {
-  state: SubmissionProgress;
-  kind: FollowupKind;
-  limit: number;
-  conversation: NativeConversation;
-  persist: () => Promise<void>;
-  operator: OperatorIO;
-  scope: WorkScope;
-  file: string;
-  recheck: () => Promise<boolean>;
-  prepare?: () => Promise<void>;
-}): Promise<boolean> {
-  const { state, kind, limit, conversation, persist, operator, scope, file } =
-    input;
-  const budget = (state.budget ??= { recovery: 0, correction: 0 });
-  // Reconcile before opening a new Pause, but an existing Pause needs a decision.
-  if (!budget.exhausted && (await input.recheck())) return false;
-  const exhausted = budget.exhausted === kind || budget[kind] >= limit;
-  if (exhausted) {
-    conversation.settleAssignment();
-    budget.exhausted = kind;
-    await persist();
-    await pauseForOperator(
-      operator,
-      `Agent Handoff ${kind} budget exhausted (limit ${limit}). Retry the ${kind} after checking the Handoff.`,
-      conversation.signal,
-      true,
-      {
-        operation:
-          kind === "recovery" ? "agent_recovery" : "handoff_correction",
-        scope,
-        references: { ...operator.pauseReferences?.(), handoffPath: file },
-      },
-    );
-  }
-  conversation.check();
-  if (exhausted) budget[kind] = 0;
-  if (exhausted && (await input.recheck())) {
-    delete budget.exhausted;
-    return false;
-  }
-  await input.prepare?.();
-  conversation.check();
-  if (input.prepare && (await input.recheck())) {
-    delete budget.exhausted;
-    return false;
-  }
-  delete budget.exhausted;
-  budget[kind]++;
-  return true;
 }
 
 export function requiredFollowup(
@@ -227,6 +248,7 @@ export function observeAssignment<R>(
   conversation: NativeConversation,
   file: () => string,
   accept: (text: string) => R | Promise<R>,
+  rejectInvalid?: (error: unknown) => void,
 ) {
   let result: R | undefined;
   const observe = async () => {
@@ -237,6 +259,7 @@ export function observeAssignment<R>(
       accept,
     );
     if (observed.kind === "valid") result = observed.result;
+    if (observed.kind === "invalid") rejectInvalid?.(observed.error);
     return observed;
   };
   return {
@@ -244,12 +267,9 @@ export function observeAssignment<R>(
       return result;
     },
     observe,
-    async recheck(kind?: FollowupKind) {
+    async recheck() {
       const current = await observe();
-      return (
-        current.kind === "valid" ||
-        (kind === "recovery" && current.kind === "invalid")
-      );
+      return current.kind === "valid";
     },
   };
 }

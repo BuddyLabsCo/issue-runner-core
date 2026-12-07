@@ -14,7 +14,6 @@ import type { PlatformAdapter, Stage, WorkScope } from "../adapter.ts";
 import { NativeConversation } from "./conversation.ts";
 import {
   assignmentSubmission,
-  authorizeFollowup,
   requiredFollowup,
   observeAssignment,
 } from "./submission.ts";
@@ -249,21 +248,13 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
           await openSession();
           return true;
         },
-        next: async (id, previous) => {
-          if (!opened) {
-            if (!expected)
-              throw new Error(
-                "unable to recover: missing exact native Session for Probe correction",
-              );
-            await openSession();
-          }
+        next: (id, previous) => {
           if (stage.probe) stage.superseded.push(stage.probe.path);
-          stage.probe = {
-            ...previous,
+          stage.probe = Object.assign(previous ?? {}, {
             path: assignment(`${purpose}-probe`),
             assignmentId: id,
             completed: false,
-          };
+          });
           return stage.probe;
         },
         waitForHandoffPoll: () => conversation.waitForHandoffPoll(clock),
@@ -402,67 +393,44 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       const kind = requiredFollowup(stage, conversation, observed);
       if (kind) {
         resumeIfMissing = false;
-        const reason =
-          observed.kind === "invalid"
-            ? observed.error instanceof Error
-              ? observed.error.message
-              : String(observed.error)
-            : "Invalid or missing Handoff";
-        const file = stage.invocation.path;
-        let eligible = true;
-        const retry = await authorizeFollowup({
-          state: stage,
+        const continued = await businessSubmission.followup({
           kind,
           limit:
             kind === "recovery"
               ? loaded.config.agentRecoveryLimit
               : loaded.config.handoffCorrectionLimit,
-          conversation,
-          persist,
-          operator,
-          scope: submissionScope(stage.assignmentId),
-          file,
-          prepare: async () => {
-            await open(recheckBusiness);
-            if (business.result === undefined && input.beforeDispatch)
-              eligible = await input.beforeDispatch();
+          assignmentId: stage.assignmentId,
+          file: stage.invocation.path,
+          observe: business.observe,
+          message: (reason) => {
+            if (kind === "correction") {
+              operator.write(`Invalid ${name} handoff: ${reason!}`);
+              stage.superseded.push(stage.invocation!.path);
+              stage.invocation = {
+                invocation_id: randomUUID(),
+                path: assignment(purpose),
+              };
+              show(stage.invocation.path);
+            }
+            const file = stage.invocation!.path;
+            return {
+              assignmentId: stage.assignmentId!,
+              handoffPath: file,
+              text:
+                kind === "correction"
+                  ? renderPrompt(handoffCorrectionInstructions, {
+                      name,
+                      reason: reason!,
+                      path: JSON.stringify(file),
+                    })
+                  : renderPrompt(recoveryInstructions, {
+                      name,
+                      path: JSON.stringify(file),
+                    }),
+            };
           },
-          recheck: () => business.recheck(kind),
         });
-        if (!eligible) return;
-        if (!retry) continue;
-        if (kind === "correction") {
-          conversation.settleAssignment();
-          operator.write(`Invalid ${name} handoff: ${reason}`);
-          stage.superseded.push(file);
-          stage.invocation = {
-            invocation_id: randomUUID(),
-            path: assignment(purpose),
-          };
-          stage.pendingPrompt = renderPrompt(handoffCorrectionInstructions, {
-            name,
-            reason,
-            path: JSON.stringify(stage.invocation.path),
-          });
-          show(stage.invocation.path);
-        } else {
-          stage.pendingPrompt = renderPrompt(recoveryInstructions, {
-            name,
-            path: JSON.stringify(file),
-          });
-        }
-        await persist();
-        await businessSubmission.submit(
-          {
-            text: stage.pendingPrompt,
-            assignmentId: stage.assignmentId,
-            handoffPath: stage.invocation.path,
-          },
-          () => business.recheck(kind),
-          () => {
-            stage.budget![kind]--;
-          },
-        );
+        if (!continued) return;
         continue;
       }
       if (observed.kind === "missing" && stage.pendingPrompt !== undefined) {
