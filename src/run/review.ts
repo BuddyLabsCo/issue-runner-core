@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
+import { pendingProbe } from "../agent/native-identity.ts";
 import { runIssueStage, type IssueStageContext } from "../agent/stage.ts";
 import {
   nonempty,
@@ -76,7 +77,9 @@ export function validateReviewContext(
   if (progress.reviews === undefined) {
     if (
       ![
+        "reserved",
         "worktree_created",
+        "probing",
         "implementing",
         "implementation_completed",
         ...(progress.noChange?.review
@@ -99,7 +102,8 @@ export function validateReviewContext(
   if (
     !Array.isArray(progress.reviews) ||
     progress.reviews.length === 0 ||
-    !nonempty(progress.roles.review?.sessionid)
+    (!nonempty(progress.roles.review?.sessionid) &&
+      !(progress.reviews.length === 1 && pendingProbe(progress.reviews[0]!)))
   )
     throw invalid();
   let handoff = parsePRExecution(JSON.stringify(progress.result));
@@ -207,6 +211,7 @@ export async function reviewImplementation(
             "inspect_review",
             `ticket:${progress.ticket}`,
             () => input.git.inspect(progress),
+            { gateExemption: "observation" },
           );
           verifyWorkspace(progress, evidence, handoff);
           return result;
@@ -246,8 +251,11 @@ export async function reviewImplementation(
           const fixBase = { ...progress, base: round.head };
           const verified = verifyHandoffWorkspace(
             fixBase,
-            await read("inspect_review_fix", `ticket:${progress.ticket}`, () =>
-              input.git.inspect(fixBase),
+            await read(
+              "inspect_review_fix",
+              `ticket:${progress.ticket}`,
+              () => input.git.inspect(fixBase),
+              { gateExemption: "observation" },
             ),
             result,
           );
@@ -257,6 +265,7 @@ export async function reviewImplementation(
               "inspect_accumulated_fixes",
               `ticket:${progress.ticket}`,
               () => input.git.inspect(progress),
+              { gateExemption: "observation" },
             ),
             { ...handoff, commits: [...handoff.commits, ...verified.commits] },
           );
@@ -286,5 +295,6 @@ export async function reviewImplementation(
         await rm(`${round.findings}.tmp`, { force: true });
       }
     },
+    { gateExemption: "cleanup" },
   );
 }

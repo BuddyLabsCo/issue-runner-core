@@ -7,7 +7,12 @@ import {
   deferred,
   implementationProgress,
 } from "../support/implementation-run.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import type {
+  ConfirmationStatus,
+  TerminalConfirmations,
+} from "../../src/run/confirmations.ts";
+import { sessionClosures } from "../support/scripted-adapter.ts";
+import { child, parentDeliveryRun, parentRun } from "../support/parent-run.ts";
 
 await test(
   "unsupported Run-level skip keeps sibling mutations gated until cancellation",
@@ -90,217 +95,271 @@ await test(
   },
 );
 
-for (const response of ["", "q"] as const) {
-  await test(`a non-Agent pause gates sibling operations and dispatch until ${response === "" ? "retry" : "cancellation"}`, async (t) => {
-    const fixture = await parentRun(t, [child(51), child(52)], {
-      ...validConfig,
-      operationRetry: 0,
-    });
-    const paused = deferred<void>();
-    const siblingObserved = deferred<void>();
-    const siblingInspecting = deferred<void>();
+await test(
+  "a queued Run Pause gates a concurrent Batch before CLI promotion",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await parentDeliveryRun(
+      t,
+      [child(51), child(52), child(53)],
+      {
+        ...validConfig,
+        operationRetry: 0,
+      },
+    );
+    const firstPrompt = deferred<void>();
+    const queued = deferred<void>();
+    const siblingHeld = deferred<void>();
+    const releaseSibling = deferred<void>();
+    const releaseFetch = deferred<void>();
+    const bothDispatched = deferred<void>();
     const answer = deferred<string>();
-    let waiting = false;
-    let failed = false;
-    const inspect = fixture.dependencies.gitWorkspace.inspect.bind(
+    let control!: TerminalConfirmations;
+    Object.assign(fixture.dependencies, {
+      onPauseControl(value: TerminalConfirmations) {
+        control = value;
+      },
+    });
+    Object.assign(fixture.dependencies.operator, {
+      confirmationStatus(status: ConfirmationStatus) {
+        if (status.pending.length) queued.resolve();
+      },
+      pause(message: string) {
+        assert.match(message, /Issue #51.*Issue inspection unavailable/);
+        firstPrompt.resolve();
+        return answer.promise;
+      },
+    });
+    const tracker = fixture.dependencies.tracker;
+    const originalRead = tracker.readIssueStart.bind(tracker);
+    tracker.readIssueStart = async (...args) => {
+      if (args[1] === 51) {
+        await siblingHeld.promise;
+        throw new Error("Issue inspection unavailable");
+      }
+      if (args[1] === 52) await releaseFetch.promise;
+      if (args[1] === 53) {
+        siblingHeld.resolve();
+        await releaseSibling.promise;
+      }
+      return originalRead(...args);
+    };
+    let fetches = 0;
+    const fetch = fixture.dependencies.gitWorkspace.fetchTargetBranch.bind(
       fixture.dependencies.gitWorkspace,
     );
-    fixture.dependencies.gitWorkspace.inspect = async (input) => {
-      if (input.worktree.endsWith("ticket-51") && !failed) {
-        failed = true;
-        await siblingInspecting.promise;
-        throw new Error("Git temporarily unavailable");
-      }
-      if (input.worktree.endsWith("ticket-52")) {
-        siblingInspecting.resolve();
-        await paused.promise;
-        siblingObserved.resolve();
-      }
-      return inspect(input);
+    fixture.dependencies.gitWorkspace.fetchTargetBranch = async (...args) => {
+      if (++fetches === 1) throw new Error("shared branch unavailable");
+      return fetch(...args);
     };
-    fixture.dependencies.operator.pause = async (message) => {
-      if (message.includes("Integration is not scripted in this fixture"))
-        return "s";
-      waiting = true;
-      paused.resolve();
-      const result = await answer.promise;
-      waiting = false;
-      return result;
-    };
-    let opens = 0;
-    const createTab = fixture.dependencies.terminalPlugin.createTab.bind(
-      fixture.dependencies.terminalPlugin,
-    );
-    fixture.dependencies.terminalPlugin.createTab = async (options) => {
-      assert.equal(
-        waiting,
-        false,
-        "a paused Run must not open another Agent tab",
-      );
-      opens += 1;
-      return createTab(options);
-    };
-    const running = fixture.run();
-    try {
-      await siblingObserved.promise;
-      await new Promise<void>((resolve) => setTimeout(resolve, 100));
-      assert.equal(opens, 0);
-    } finally {
-      answer.resolve(response);
-    }
-    const result = await running;
-    assert.equal(
-      result.summary.outcome,
-      response === "" ? "incomplete" : "cancelled",
-    );
-    assert.deepEqual(
-      [...fixture.dispatched].sort(),
-      response === "" ? [51, 52] : [],
-    );
-  });
-
-  await test(`a pause gates Probe submission in an already-open sibling tab until ${response === "" ? "retry" : "cancellation"}`, async (t) => {
-    const fixture = await parentRun(t, [child(51), child(52)], {
-      ...validConfig,
-      operationRetry: 0,
-    });
-    const starting = deferred<void>();
-    const paused = deferred<void>();
-    const startupFinished = deferred<void>();
-    const answer = deferred<string>();
-    let failed = false;
-    const inspect = fixture.dependencies.gitWorkspace.inspect.bind(
-      fixture.dependencies.gitWorkspace,
-    );
-    fixture.dependencies.gitWorkspace.inspect = async (input) => {
-      if (input.worktree.endsWith("ticket-51") && !failed) {
-        failed = true;
-        await starting.promise;
-        throw new Error("Git temporarily unavailable");
-      }
-      return inspect(input);
-    };
-    const start = fixture.dependencies.terminalPlugin.execute.bind(
-      fixture.dependencies.terminalPlugin,
-    );
-    fixture.dependencies.terminalPlugin.execute = async (tab, command) => {
-      await start(tab, command);
-      starting.resolve();
-      await paused.promise;
-      startupFinished.resolve();
-      return undefined;
-    };
-    fixture.dependencies.operator.pause = async (message) => {
-      if (message.includes("Integration is not scripted in this fixture"))
-        return "s";
-      paused.resolve();
-      return answer.promise;
-    };
-    const submitted: string[] = [];
-    const submitText = fixture.dependencies.terminalPlugin.onInput.bind(
+    const submit = fixture.dependencies.terminalPlugin.onInput.bind(
       fixture.dependencies.terminalPlugin,
     );
     fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
-      submitted.push(text);
-      await submitText(tab, text);
+      await submit(tab, text);
+      if (fixture.dispatched.length === 2) bothDispatched.resolve();
     };
     const running = fixture.run();
     try {
-      await startupFinished.promise;
-      await new Promise<void>((resolve) => setTimeout(resolve, 100));
-      assert.deepEqual(submitted, [validConfig.agents.implement.start]);
+      await firstPrompt.promise;
+      releaseFetch.resolve();
+      await queued.promise;
+      const [issue, run] = control.pauses;
+      assert.deepEqual(issue!.scope, {
+        kind: "issue",
+        issue: { issueNumber: 51 },
+      });
+      assert.equal(issue!.operation, "start_issue");
+      assert.equal(run!.scope.kind, "run");
+      assert.equal(run!.state, "queued");
+      assert.equal(run!.operation, "fetch_target_branch");
+      assert.ok(run!.logPath);
+      assert.deepEqual(run!.allowedActions, ["retry", "cancel"]);
+      releaseSibling.resolve();
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      assert.equal(fixture.writes.includes("assignee:53"), false);
+      assert.deepEqual(fixture.dispatched, []);
+      await control.respondToPause(control.runId, run!.pauseId, "retry");
+      await bothDispatched.promise;
+      assert.deepEqual(
+        control.pauses.map((p) => p.pauseId),
+        [issue!.pauseId],
+      );
+      assert.deepEqual([...fixture.dispatched].sort(), [52, 53]);
+      await control.respondToPause(control.runId, issue!.pauseId, "skip");
+      answer.resolve("");
+      assert.equal((await running).summary.outcome, "incomplete");
+      assert.equal(fetches, 2);
+      assert.equal(fixture.writes.includes("assignee:51"), false);
     } finally {
-      answer.resolve(response);
+      releaseFetch.resolve();
+      releaseSibling.resolve();
+      answer.resolve("q");
+      fixture.controller.abort();
+      await running;
     }
-    const result = await running;
-    assert.equal(
-      result.summary.outcome,
-      response === "" ? "incomplete" : "cancelled",
+  },
+);
+
+for (const response of ["", "q"] as const) {
+  await test(
+    `an Issue Pause leaves sibling Agent dispatch available before ${response === "" ? "retry" : "cancellation"}`,
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await parentDeliveryRun(t, [child(51), child(52)], {
+        ...validConfig,
+        operationRetry: 0,
+      });
+      const paused = deferred<void>();
+      const siblingInspecting = deferred<void>();
+      const siblingDispatched = deferred<void>();
+      const answer = deferred<string>();
+      let failed = false;
+      const inspect = fixture.dependencies.gitWorkspace.inspect.bind(
+        fixture.dependencies.gitWorkspace,
+      );
+      fixture.dependencies.gitWorkspace.inspect = async (input) => {
+        if (input.worktree.endsWith("ticket-51") && !failed) {
+          failed = true;
+          await siblingInspecting.promise;
+          throw new Error("Git temporarily unavailable");
+        }
+        if (input.worktree.endsWith("ticket-52")) {
+          siblingInspecting.resolve();
+          await paused.promise;
+        }
+        return inspect(input);
+      };
+      fixture.dependencies.operator.pause = async (message) => {
+        assert.match(message, /Issue #51.*Git temporarily unavailable/);
+        paused.resolve();
+        return answer.promise;
+      };
+      const submit = fixture.dependencies.terminalPlugin.onInput.bind(
+        fixture.dependencies.terminalPlugin,
+      );
+      fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
+        await submit(tab, text);
+        if (fixture.dispatched.includes(52)) siblingDispatched.resolve();
+      };
+      const running = fixture.run();
+      try {
+        await siblingDispatched.promise;
+        assert.deepEqual(fixture.dispatched, [52]);
+      } finally {
+        answer.resolve(response);
+      }
+      const result = await running;
+      assert.equal(
+        result.summary.outcome,
+        response === "" ? "succeeded" : "cancelled",
+      );
+      assert.deepEqual(
+        [...fixture.dispatched].sort(),
+        response === "" ? [51, 52] : [52],
+      );
+    },
+  );
+}
+
+for (const sharedFailure of [false, true]) {
+  await test(`an Issue-local failure leaves sibling Operator input active until ${sharedFailure ? "a shared input failure" : "retry"}`, async (t) => {
+    const fixture = await parentDeliveryRun(t, [child(51), child(52)], {
+      ...validConfig,
+      operationRetry: 0,
+    });
+    const assigned = deferred<void>();
+    const paused = deferred<void>();
+    const answer = deferred<string>();
+    let pauseSignal: AbortSignal | undefined;
+    const failed = deferred<void>();
+    let lookupFailed = false;
+    fixture.dependencies.operator.pause = async (
+      _message: string,
+      signal?: AbortSignal,
+    ) => {
+      pauseSignal = signal;
+      paused.resolve();
+      return answer.promise;
+    };
+    const inspect = fixture.dependencies.gitWorkspace.inspect.bind(
+      fixture.dependencies.gitWorkspace,
     );
-    assert.deepEqual(
-      [...fixture.dispatched].sort(),
-      response === "" ? [51, 52] : [],
+    fixture.dependencies.gitWorkspace.inspect = async (input) => {
+      if (!lookupFailed && input.worktree.endsWith("ticket-51")) {
+        await assigned.promise;
+        lookupFailed = true;
+        throw new Error("Git unavailable");
+      }
+      return inspect(input);
+    };
+    const submitText = fixture.dependencies.terminalPlugin.onInput.bind(
+      fixture.dependencies.terminalPlugin,
     );
-    if (response === "q")
-      assert.deepEqual(submitted, [validConfig.agents.implement.start]);
+    const closeSession = sessionClosures(fixture.dependencies.adapter);
+    let failedOnce = false;
+    fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
+      if (text.startsWith("Implementation assignment\n")) {
+        assigned.resolve();
+        await paused.promise;
+        if (!failedOnce) {
+          failedOnce = true;
+          failed.resolve();
+          closeSession(tab);
+          return;
+        }
+      }
+      await submitText(tab, text);
+    };
+    const running = fixture.run();
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await failed.promise;
+      await Promise.race([
+        running.then(() =>
+          assert.fail(
+            "Issue-local failure must not terminate the unresolved sibling pause",
+          ),
+        ),
+        new Promise<void>((resolve) => {
+          deadline = setTimeout(resolve, 100);
+        }),
+      ]);
+      assert.equal(pauseSignal?.aborted, false);
+      if (sharedFailure)
+        answer.reject(new Error("shared Operator input failed"));
+      else answer.resolve("");
+      const result = await running;
+      assert.equal(result.summary.outcome, "failed");
+      assert.match(
+        result.summary.failure!,
+        sharedFailure
+          ? /shared Operator input failed/u
+          : /Agent Session unexpectedly closed/u,
+      );
+      const sibling = await implementationProgress(fixture.directory, 51);
+      if (sharedFailure) assert.equal(sibling.phase, "reserved");
+      else assert.equal(sibling.publication?.phase, "delivered");
+      assert.equal(
+        (await implementationProgress(fixture.directory, 52)).phase,
+        "implementing",
+      );
+      assert.equal(
+        fixture.children[0]!.state,
+        sharedFailure ? "open" : "closed",
+      );
+      assert.equal(fixture.children[1]!.state, "open");
+      assert.equal(fixture.merged.size, sharedFailure ? 0 : 1);
+    } finally {
+      clearTimeout(deadline);
+      answer.resolve("");
+      await running;
+    }
   });
 }
 
-await test("a fatal sibling error interrupts unresolved Operator input and retains both executions", async (t) => {
-  const fixture = await parentRun(t, [child(51), child(52)], {
-    ...validConfig,
-    operationRetry: 0,
-  });
-  const assigned = deferred<void>();
-  const paused = deferred<void>();
-  const answer = deferred<string>();
-  let pauseSignal: AbortSignal | undefined;
-  fixture.dependencies.operator.pause = async (
-    _message: string,
-    signal?: AbortSignal,
-  ) => {
-    pauseSignal = signal;
-    paused.resolve();
-    return answer.promise;
-  };
-  const inspect = fixture.dependencies.gitWorkspace.inspect.bind(
-    fixture.dependencies.gitWorkspace,
-  );
-  fixture.dependencies.gitWorkspace.inspect = async (input) => {
-    if (input.worktree.endsWith("ticket-51")) {
-      await assigned.promise;
-      throw new Error("Git unavailable");
-    }
-    return inspect(input);
-  };
-  const submitText = fixture.dependencies.terminalPlugin.onInput.bind(
-    fixture.dependencies.terminalPlugin,
-  );
-  fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
-    if (text.startsWith("Implementation assignment\n")) {
-      assigned.resolve();
-      await paused.promise;
-      throw new Error("sibling transport failed");
-    }
-    await submitText(tab, text);
-  };
-  const running = fixture.run();
-  let deadline: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const result = await Promise.race([
-      running,
-      new Promise<never>((_resolve, reject) => {
-        deadline = setTimeout(
-          () =>
-            reject(
-              new Error(
-                "Run still waits for Operator input after sibling failure",
-              ),
-            ),
-          1000,
-        );
-      }),
-    ]);
-    assert.equal(result.summary.outcome, "failed");
-    assert.match(result.summary.failure!, /sibling transport failed/u);
-    assert.equal(pauseSignal?.aborted, true);
-    assert.equal(
-      (await implementationProgress(fixture.directory, 51)).phase,
-      "reserved",
-    );
-    assert.equal(
-      (await implementationProgress(fixture.directory, 52)).phase,
-      "implementing",
-    );
-  } finally {
-    clearTimeout(deadline);
-    answer.resolve("");
-    await running;
-  }
-});
-
 await test(
-  "a sibling failure closes real Operator input even when the outer signal and stdin remain open",
+  "explicit cancellation closes real Operator input after an Issue-local sibling failure",
   { timeout: 10_000 },
   async (t) => {
     const childProcess = spawn(
@@ -314,6 +373,7 @@ await test(
       import { TerminalOperator } from ${JSON.stringify(new URL("../../src/adapters/terminal.ts", import.meta.url).href)};
       import { parentRun, child } from ${JSON.stringify(new URL("../support/parent-run.ts", import.meta.url).href)};
       import { validConfig } from ${JSON.stringify(new URL("../support/cli-project.ts", import.meta.url).href)};
+      import { sessionClosures } from ${JSON.stringify(new URL("../support/scripted-adapter.ts", import.meta.url).href)};
       await test("real paused input", async (t) => {
         const fixture = await parentRun(t, [child(51), child(52)], { ...validConfig, operationRetry: 0 });
         let assigned;
@@ -336,18 +396,20 @@ await test(
           }
           return inspect(input);
         };
+        const closeSession = sessionClosures(fixture.dependencies.adapter);
         const submit = fixture.dependencies.terminalPlugin.onInput.bind(fixture.dependencies.terminalPlugin);
         fixture.dependencies.terminalPlugin.onInput = async (tab, text) => {
           if (text.startsWith("Implementation assignment\\n")) {
             assigned();
             await inputStarted;
-            throw new Error("sibling transport failed");
+            console.log("ISSUE_FAILURE");
+            closeSession(tab);
+            return;
           }
           return submit(tab, text);
         };
         const result = await fixture.run();
-        assert.equal(result.summary.outcome, "failed");
-        assert.match(result.summary.failure, /sibling transport failed/);
+        assert.equal(result.summary.outcome, "cancelled");
         assert.equal(fixture.controller.signal.aborted, false);
         console.log("COMPLETED_WITH_OPEN_STDIN");
       });
@@ -356,9 +418,14 @@ await test(
       { signal: t.signal },
     );
     let stdout = "";
+    let cancelled = false;
     let stderr = "";
     childProcess.stdout.setEncoding("utf8").on("data", (text: string) => {
       stdout += text;
+      if (stdout.includes("ISSUE_FAILURE") && !cancelled) {
+        cancelled = true;
+        childProcess.stdin.write("q\n");
+      }
     });
     childProcess.stderr.setEncoding("utf8").on("data", (text: string) => {
       stderr += text;

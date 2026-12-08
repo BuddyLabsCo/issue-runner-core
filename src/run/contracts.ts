@@ -1,3 +1,4 @@
+import type { PauseAction, PauseDetails, WorkScope } from "../adapter.ts";
 import type { ConfirmationStatus } from "./confirmations.ts";
 
 // Source workflow boundaries, extracted as needed by the supported Run slice.
@@ -306,6 +307,14 @@ export interface Clock {
 export interface OperatorIO {
   skipScope?: string;
   intervene?(): () => void;
+  advance?<T>(
+    action: () => Promise<T>,
+    scope?: WorkScope,
+    signal?: AbortSignal,
+  ): Promise<T>;
+  admissionRevision?(): number;
+  pauseScope?: () => WorkScope;
+  pauseReferences?: () => Pick<PauseDetails, "pullRequest" | "handoffPath">;
   write(message: string): void;
   confirmationStatus?(status: ConfirmationStatus): void;
   // Close active input when the supplied signal is cancelled.
@@ -313,6 +322,15 @@ export interface OperatorIO {
     message: string,
     signal?: AbortSignal,
     identity?: string,
+    allowsSkip?: boolean,
+    details?: {
+      operation?: string;
+      reason?: string;
+      scope?: WorkScope;
+      action?: Exclude<PauseAction, "continue" | "skip">;
+      allowedActions?: readonly PauseAction[];
+      references?: Pick<PauseDetails, "pullRequest" | "handoffPath">;
+    },
   ): Promise<string | null>;
 }
 

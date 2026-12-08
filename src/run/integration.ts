@@ -16,11 +16,7 @@ import type {
 import type { ReadOperation } from "./discovery.ts";
 import type { RunContext, RunSummary } from "./run.ts";
 import { pendingRepair } from "./repair.ts";
-import {
-  OperationStopped,
-  pauseForOperator,
-  TicketSkipped,
-} from "./operations.ts";
+import { OperationStopped, pauseForOperator } from "./operations.ts";
 
 export async function integrateImplementation(input: {
   progress: ImplementationProgress;
@@ -124,6 +120,8 @@ export async function integrateImplementation(input: {
         context.operator,
         "Mergeability observation timed out.",
         context.signal,
+        false,
+        { operation: "observe_mergeability" },
       );
       delete publication.mergeDeadline;
       delete publication.mergeStartedAt;
@@ -179,6 +177,8 @@ export async function integrateImplementation(input: {
         context.operator,
         state.mergeFailure,
         context.signal,
+        false,
+        { operation: "request_squash_merge" },
       );
       if (publication.phase === "merge_requested") {
         publication.phase = "pending_merge";
@@ -320,6 +320,8 @@ export async function integrateImplementation(input: {
         context.operator,
         "Merge confirmation timed out.",
         context.signal,
+        false,
+        { operation: "observe_merge_confirmation" },
       );
       publication.phase = "pending_merge";
       delete publication.mergeDeadline;
@@ -426,15 +428,6 @@ export async function integrateBatch(input: {
   results: RunSummary[];
 }): Promise<RunSummary[]> {
   const { batch, ready, results } = input;
-  if (
-    batch.some(
-      (number, index) =>
-        !ready.has(number) &&
-        results[index]!.outcome !== "no_work" &&
-        results[index]!.outcome !== "succeeded",
-    )
-  )
-    return results;
   const ordered = [...ready].sort(
     ([, a], [, b]) =>
       Date.parse(a.pullRequest.createdAt) -
@@ -443,12 +436,9 @@ export async function integrateBatch(input: {
   );
   for (const [number, integration] of ordered) {
     const index = batch.indexOf(number);
-    try {
-      results[index] = await integration.complete();
-    } catch (error) {
-      if (!(error instanceof TicketSkipped)) throw error;
-    }
-    if (results[index]!.outcome !== "succeeded") break;
+    if (results[index]!.outcome === "failed") continue;
+    const result = await integration.complete();
+    results[index] = result;
   }
   return results;
 }

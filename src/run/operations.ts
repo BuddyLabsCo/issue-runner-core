@@ -1,11 +1,31 @@
+import { stripVTControlCharacters } from "node:util";
+import type { PauseAction, WorkScope } from "../adapter.ts";
 import type { AuditEvent, AuditLog } from "../audit.ts";
 import type { TerminalConfirmations } from "./confirmations.ts";
 import type { OperationProgress } from "../recovery.ts";
 import type { Clock, OperatorIO, RetryPolicy } from "./contracts.ts";
 
+export function sanitizePauseText(message: unknown): string {
+  let text: string;
+  try {
+    text = String(message);
+  } catch {
+    return "Unprintable diagnostic";
+  }
+  return stripVTControlCharacters(text)
+    .replace(/https?:\/\/[^\s/@]+@/giu, "https://[redacted]@")
+    .replace(/(?:gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+)/giu, "[redacted]")
+    .replace(
+      /(Bearer\s+|(?:token|password|secret)=)[^\s&]+/giu,
+      "$1[redacted]",
+    );
+}
+
 export class OperatorCancelled extends Error {}
+export class PauseInvalidated extends Error {}
 export class OperationStopped extends Error {}
 export class TicketSkipped extends Error {}
+export class RunFault extends Error {}
 
 export async function cancellableSleep(
   clock: Clock,
@@ -39,6 +59,7 @@ export async function cancellableOperation<T>(
 
 export interface OperationOptions<T> {
   operator?: OperatorIO;
+  gateExemption?: "observation" | "persistence" | "cleanup";
   retry?: "automatic" | "manual" | "never";
   auditResult?: (result: T) => "succeeded" | "skipped";
   reconcile?: () => Promise<
@@ -88,13 +109,40 @@ export function scopeOperator(
   operator: OperatorIO,
   scope: string | undefined = operator.skipScope,
   identity: () => string = () => scope ?? "Run",
+  pauseScope: () => WorkScope = () =>
+    operator.pauseScope?.() ?? { kind: "run" },
+  references = operator.pauseReferences,
 ): OperatorIO {
   return {
     ...(scope === undefined ? {} : { skipScope: scope }),
+    pauseScope,
+    ...(operator.admissionRevision
+      ? { admissionRevision: () => operator.admissionRevision!() }
+      : {}),
+    ...(references ? { pauseReferences: references } : {}),
     ...(operator.intervene ? { intervene: () => operator.intervene!() } : {}),
+    ...(operator.advance
+      ? {
+          advance: <T>(
+            action: () => Promise<T>,
+            target?: WorkScope,
+            signal?: AbortSignal,
+          ) => operator.advance!(action, target ?? pauseScope(), signal),
+        }
+      : {}),
     write: (message) => operator.write(message),
-    pause: (message, signal, origin) =>
-      operator.pause(message, signal, origin ?? identity()),
+    pause: (message, signal, origin, allowsSkip, details) =>
+      operator.pause(
+        message,
+        signal,
+        origin ?? identity(),
+        allowsSkip ?? Boolean(scope),
+        {
+          scope: pauseScope(),
+          ...(references ? { references: references() } : {}),
+          ...details,
+        },
+      ),
   };
 }
 
@@ -103,49 +151,83 @@ export function serializeOperator(
   controller: AbortController,
   signal: AbortSignal,
   confirmations: TerminalConfirmations,
-): OperatorIO & { advance<T>(action: () => Promise<T>): Promise<T> } {
-  let requests = 0;
-  let pauses = 0;
+  {
+    clock = { now: () => new Date() },
+    logPath,
+  }: { clock?: Pick<Clock, "now">; logPath?: string } = {},
+): OperatorIO & {
+  advance<T>(
+    action: () => Promise<T>,
+    scope?: WorkScope,
+    requestSignal?: AbortSignal,
+  ): Promise<T>;
+} {
+  let holds = 0;
   let resumed: Promise<void>;
   let resume!: () => void;
   const intervene = () => {
-    if (pauses++ === 0)
+    if (holds++ === 0)
       resumed = new Promise<void>((resolve) => {
         resume = resolve;
       });
     return () => {
-      if (--pauses === 0) resume();
+      if (--holds === 0) resume();
     };
+  };
+  const advance = async <T>(
+    action: () => Promise<T>,
+    scope: WorkScope = { kind: "run" },
+    requestSignal = signal,
+  ): Promise<T> => {
+    if (holds) await cancellableOperation(() => resumed, requestSignal);
+    return confirmations.advance(
+      scope,
+      () => (holds ? advance(action, scope, requestSignal) : action()),
+      requestSignal,
+    );
   };
   return {
     intervene,
-    advance(action) {
-      if (pauses > 0) return resumed.then(() => this.advance(action));
-      signal.throwIfAborted();
-      return action();
-    },
+    advance,
+    admissionRevision: () => confirmations.admissionRevision,
     write: (message) => operator.write(message),
-    async pause(message, requestSignal, identity) {
-      const release = intervene();
+    async pause(message, requestSignal, identity, allowsSkip = false, details) {
+      const scope = details?.scope ?? { kind: "run" };
+      const legal: PauseAction[] = [
+        ...(details?.allowedActions ?? [details?.action ?? "retry", "cancel"]),
+      ];
+      if (!details?.allowedActions && allowsSkip && scope.kind === "issue")
+        legal.splice(1, 0, "skip");
+      const operation = details?.operation ?? "workflow_intervention";
       try {
-        const response = await confirmations.request({
-          id: `operator:${++requests}`,
-          message:
-            identity === undefined
+        const response = await confirmations.open(
+          {
+            scope,
+            message: !identity
               ? message
               : `[Operator Pause] ${identity}: ${message}`,
-          accepts: (response) =>
-            response === "" || response === "s" || response === "q",
-          ...(requestSignal ? { signal: requestSignal } : {}),
-        });
+            allowedActions: legal,
+            operation,
+            reason: {
+              code: "INTERVENTION_REQUIRED",
+              message: details?.reason ?? message,
+            },
+            openedAt: clock.now().toISOString(),
+            ...(logPath ? { logPath } : {}),
+            ...details?.references,
+          },
+          requestSignal,
+        );
         if (response === "q" || response === null)
           controller.abort(new OperatorCancelled("operator cancelled"));
         return response;
       } catch (error) {
-        if (!requestSignal?.aborted) controller.abort(error);
+        if (
+          !requestSignal?.aborted &&
+          !(error instanceof PauseInvalidated || error instanceof TicketSkipped)
+        )
+          controller.abort(error);
         throw error;
-      } finally {
-        release();
       }
     },
   };
@@ -169,6 +251,8 @@ export async function supervisedAuditWrite(
           operator,
           "Audit write failed. Retry the same log action.",
           signal,
+          false,
+          { scope: { kind: "run" }, operation: "audit_write" },
         );
       }
     }
@@ -182,27 +266,30 @@ export async function pauseForOperator(
   reason: string,
   signal?: AbortSignal,
   allowsSkip = false,
+  details?: Parameters<OperatorIO["pause"]>[4],
 ): Promise<void> {
-  const release = operator.intervene?.();
-  try {
-    for (;;) {
-      signal?.throwIfAborted();
-      const response = await operator.pause(
-        `${reason} Enter to retry, ${allowsSkip && operator.skipScope ? `s to skip ${operator.skipScope}, ` : ""}q/EOF to cancel. Other input is unsupported.`,
-        signal,
+  for (;;) {
+    signal?.throwIfAborted();
+    const skip =
+      allowsSkip &&
+      Boolean(operator.skipScope) &&
+      operator.pauseScope?.().kind !== "run";
+    const response = await operator.pause(
+      `${reason} Enter to retry, ${skip ? `s to skip ${operator.skipScope}, ` : ""}q/EOF to cancel. Other input is unsupported.`,
+      signal,
+      undefined,
+      skip,
+      { ...details, reason },
+    );
+    signal?.throwIfAborted();
+    if (response === "q" || response === null)
+      throw new OperatorCancelled("operator cancelled");
+    if (response === "") return;
+    if (response === "s" && skip)
+      throw new TicketSkipped(
+        `skipped ${operator.skipScope}; side effects may remain, including unknown resources from unobserved writes`,
       );
-      signal?.throwIfAborted();
-      if (response === "q" || response === null)
-        throw new OperatorCancelled("operator cancelled");
-      if (response === "") return;
-      if (response === "s" && allowsSkip && operator.skipScope)
-        throw new TicketSkipped(
-          `skipped ${operator.skipScope}; side effects may remain, including unknown resources from unobserved writes`,
-        );
-      operator.write("Unsupported input.");
-    }
-  } finally {
-    release?.();
+    operator.write("Unsupported input.");
   }
 }
 
@@ -219,6 +306,7 @@ interface ExternalOperation<T> extends OperationOptions<T> {
 async function attemptOperation<T>(
   operation: ExternalOperation<T>,
   attempt: number,
+  recheck: boolean,
 ): Promise<
   { outcome: "succeeded"; result: T } | { outcome: "failed"; error: unknown }
 > {
@@ -234,7 +322,11 @@ async function attemptOperation<T>(
   await record("started", null);
   let result: T;
   try {
-    result = await operation.action();
+    const observed = recheck ? await operation.reconcile?.() : undefined;
+    result =
+      observed?.outcome === "completed"
+        ? observed.result
+        : await operation.action();
   } catch (error) {
     signal?.throwIfAborted();
     await record(
@@ -244,6 +336,7 @@ async function attemptOperation<T>(
     if (
       error instanceof OperatorCancelled ||
       error instanceof OperationStopped ||
+      error instanceof RunFault ||
       error instanceof TicketSkipped
     )
       throw error;
@@ -277,6 +370,7 @@ export async function externalRead<T>(
     await recovery.persist();
   };
   let progress = recovery?.states[recovery.key] ?? { consumed: 0, error: "" };
+  let recheck = false;
   for (;;) {
     if (progress.consumed > retries) {
       await pauseForOperator(
@@ -284,7 +378,9 @@ export async function externalRead<T>(
         `Operation failed: ${progress.error || "previous attempt did not complete"}`,
         signal,
         true,
+        { operation: operation.event(1).operation },
       );
+      recheck = true;
       progress = { consumed: 0, error: "" };
       await persist();
       continue;
@@ -302,7 +398,8 @@ export async function externalRead<T>(
       progress.consumed = attempt;
       await persist(progress);
     }
-    const result = await attemptOperation(operation, attempt);
+    const result = await attemptOperation(operation, attempt, recheck);
+    recheck = false;
     if (result.outcome === "succeeded") {
       if (progress.consumed) await persist();
       return result.result;

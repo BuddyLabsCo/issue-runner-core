@@ -12,7 +12,7 @@ await test("Probe output contains only discovered identity", async (t) => {
     const prompt = fixture.state.submissions.at(-1)!.text;
     assert.doesNotMatch(
       prompt,
-      /probe_id|run_id|execution_id|Repository:|Project:|Accepted scope|owner\/repo/u,
+      /probe_id|run_id|ownership_id|execution_id|Repository:|Project:|Accepted scope|owner\/repo/u,
     );
     await nativeProbe(assignment);
   };
@@ -22,7 +22,12 @@ await test("Probe output contains only discovered identity", async (t) => {
     await readFile(saved.probe!.path, "utf8"),
   ) as Record<string, unknown>;
   assert.deepEqual(Object.keys(result).sort(), ["sessionid"]);
-  assert.deepEqual(Object.keys(saved.probe!), ["path"]);
+  assert.deepEqual(Object.keys(saved.probe!), [
+    "path",
+    "assignmentId",
+    "completed",
+  ]);
+  assert.ok(saved.probe!.assignmentId);
 });
 
 await test("superseded Probe output cannot satisfy the active path", async (t) => {
@@ -30,9 +35,10 @@ await test("superseded Probe output cannot satisfy the active path", async (t) =
   const paths: string[] = [];
   fixture.state.onProbe = async (assignment) => {
     paths.push(String(assignment.path));
-    await publish(paths[0]!, {
-      sessionid: paths.length === 1 ? "latest" : "actual-native-session",
-    });
+    await publish(
+      paths[0]!,
+      paths.length === 1 ? {} : { sessionid: "actual-native-session" },
+    );
   };
   fixture.state.onSleep = async (ms) => {
     if (ms === 250) fixture.controller.abort();
@@ -51,14 +57,22 @@ await test("invalid Probes receive immediate feedback beyond the Operator retry 
     operationRetryDelay: [300],
   });
   const assignments: Record<string, unknown>[] = [];
+  let pauses = 0;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /correction budget exhausted/u);
+    assert.equal(assignments.length, 4);
+    pauses++;
+    return "";
+  };
   fixture.state.onProbe = async (assignment) => {
     assert.equal(fixture.state.taskCount, 0);
     assignments.push(assignment);
     const progress = await fixture.snapshot();
     assert.equal(progress.probe?.path, assignment.path);
-    await publish(String(assignment.path), {
-      sessionid: assignments.length < 5 ? "latest" : "actual-native-session",
-    });
+    await publish(
+      String(assignment.path),
+      assignments.length < 5 ? {} : { sessionid: "actual-native-session" },
+    );
   };
   fixture.state.onSleep = async (ms) => {
     if (ms === 250) fixture.controller.abort();
@@ -66,6 +80,7 @@ await test("invalid Probes receive immediate feedback beyond the Operator retry 
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
   assert.equal(fixture.state.probeCount, 5);
+  assert.equal(pauses, 1);
   assert.equal(fixture.state.taskCount, 1);
   assert.deepEqual(
     fixture.state.sleeps.filter((ms) => ms !== 30_000 && ms !== 10_000),

@@ -458,15 +458,15 @@ await posixTest(
   },
 );
 
-// The installed terminal entry must retain the public contract versions.
+// The installed Adapter entry must retain the public contract versions.
 await posixTest(
-  "a terminal entry with an incompatible contract is rejected",
+  "an Adapter entry with an incompatible contract is rejected",
   (t) => {
     const fixture = createPublishFixture(t, {
       ...readyPackage,
       files: {
         ...readyPackage.files,
-        "dist/terminal.js": "export const terminalContractVersion = 99;\n",
+        "dist/adapter.js": "export const adapterContractVersion = 99;\n",
       },
     });
     const { merge, tarball } = mergedRelease(fixture);

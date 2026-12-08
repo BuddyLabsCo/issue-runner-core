@@ -1,12 +1,14 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
-import { terminalModule } from "../support/cli-dependencies.ts";
+import { adapterModule } from "../support/cli-dependencies.ts";
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import test from "node:test";
 import type { TestTerminal } from "../support/cli-dependencies.ts";
 import { executeCli } from "../../src/cli.ts";
 import {
+  deferred,
   implementationCommand,
   implementationRun,
 } from "../support/implementation-run.ts";
@@ -111,7 +113,7 @@ await test("independent handles can complete while another handle's command tran
         entered();
         await pending;
       }
-      await target.execute(tab, command);
+      return target.execute(tab, command);
     },
     async closeTab(tab) {
       await routes.get(tab)!.closeTab(tab);
@@ -119,14 +121,14 @@ await test("independent handles can complete while another handle's command tran
   };
   const firstRun = executeCli(implementationCommand, {
     ...first.dependencies,
-    terminal: terminalModule(plugin),
+    adapter: adapterModule(plugin),
   });
   await started;
   assert.equal(
     (
       await executeCli(implementationCommand, {
         ...second.dependencies,
-        terminal: terminalModule(plugin),
+        adapter: adapterModule(plugin),
       })
     ).summary.outcome,
     "incomplete",
@@ -164,6 +166,33 @@ await test("a transient close failure retries the same owned handle after the op
   );
   assert.equal(fixture.state.taskCount, 1);
   assert.equal((await fixture.snapshot()).phase, "implementation_completed");
+});
+
+await test("a late successful close is acknowledged on retry without closing again", async (t) => {
+  const fixture = await implementationRun(t);
+  const started = deferred<void>();
+  const release = deferred<void>();
+  fixture.state.onClose = async () => {
+    started.resolve();
+    await release.promise;
+  };
+  fixture.state.onSleep = async (ms) => {
+    if (ms === 1_000) {
+      release.resolve();
+      await setImmediate();
+    }
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const running = fixture.run();
+  await started.promise;
+  t.mock.timers.tick(60_000);
+  const result = await running;
+  assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
+  assert.equal(fixture.state.closedTabs.length, 1);
+  assert.equal(fixture.state.taskCount, 1);
+  assert.ok(fixture.state.sleeps.includes(1_000));
+  assert.equal(fixture.state.manualTabs.length, 1);
+  assert.deepEqual(fixture.dependencies.pauses, []);
 });
 
 await test("operator-authorized close retry never repeats the accepted implementation", async (t) => {

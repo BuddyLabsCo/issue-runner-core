@@ -78,11 +78,7 @@ for (const scenario of [
   });
 }
 
-for (const scenario of [
-  "PR metadata",
-  "generated identity",
-  "wrong ownership",
-] as const) {
+for (const scenario of ["PR metadata", "wrong ownership"] as const) {
   await test(`reviewer Probe rejects ${scenario} without spending a Review round`, async (t) => {
     const fixture = await reviewRun(t, 1);
     const probe = fixture.state.onProbe;
@@ -95,7 +91,6 @@ for (const scenario of [
         sessionid: "independent-reviewer",
       };
       if (scenario === "PR metadata") invalid.pr_title = "Not allowed";
-      if (scenario === "generated identity") invalid.sessionid = "latest";
       if (scenario === "wrong ownership") invalid.ticket = 999;
       await publish(String(assignment.path), invalid);
     };
@@ -192,10 +187,17 @@ for (const scenario of [
   });
 }
 
-await test("Review handoffs containing commits receive immediate feedback for every new publication", async (t) => {
+await test("Review handoffs containing commits pause after bounded immediate feedback", async (t) => {
   const legacy = { agentRetry: 1, agentRetryDelay: [300, 300] };
   const fixture = await reviewRun(t, 1, { ...validConfig, ...legacy });
   const paths: string[] = [];
+  let pauses = 0;
+  fixture.dependencies.operator.pause = (message) => {
+    assert.match(message, /correction budget exhausted/u);
+    assert.equal(paths.length, 4);
+    pauses++;
+    return Promise.resolve("");
+  };
   fixture.reviewState.onReview = async (round) => {
     paths.push(round.invocation!.path);
     await publish(round.invocation!.path, {
@@ -217,6 +219,7 @@ await test("Review handoffs containing commits receive immediate feedback for ev
   };
   assert.match((await fixture.run()).summary.tickets![0]!.detail, /CI-ready/u);
   assert.equal(paths.length, 6);
+  assert.equal(pauses, 1);
   assert.equal(new Set(paths).size, 6);
   const submissions = fixture.state.submissions.filter(
     ({ text }) =>

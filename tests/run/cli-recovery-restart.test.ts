@@ -116,7 +116,7 @@ await test("explicit whole-Issue restart retains failed resources and resets onl
   assert.deepEqual(fixture.state.cleanup, []);
 });
 
-await test("uncertain native resume delivery offers same-tab continuation, skip or exit", async (t) => {
+await test("uncertain native resume launch offers explicit restart or exit", async (t) => {
   const fixture = await implementationRun(t);
   fixture.state.onTask = async () => fixture.controller.abort();
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
@@ -126,7 +126,7 @@ await test("uncertain native resume delivery offers same-tab continuation, skip 
   fixture.dependencies.operator.pause = async (message) => {
     assert.match(
       message,
-      /Operation failed: .*delivery is uncertain.*will not be replayed: native context unavailable.*Enter to retry, s to skip Issue #50, q\/EOF to cancel/u,
+      /Enter to restart the entire Issue #50, or q to exit Runner/u,
     );
     pauses += 1;
     return "q";
@@ -142,10 +142,70 @@ await test("uncertain native resume delivery offers same-tab continuation, skip 
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "cancelled", JSON.stringify(result));
   assert.equal(pauses, 1);
-  assert.ok(!fixture.dependencies.messages.includes("unable to recover"));
+  assert.ok(fixture.dependencies.messages.includes("unable to recover"));
   assert.deepEqual((await fixture.snapshot()).roles, saved.roles);
   assert.equal(fixture.state.probeCount, 1);
   assert.equal(fixture.state.taskCount, 1);
+  assert.deepEqual(fixture.state.cleanup, []);
+});
+
+await test("explicit restart after uncertain native resume reports only replacement execution", async (t) => {
+  const fixture = await implementationRun(t);
+  fixture.state.onTask = async () => fixture.controller.abort();
+  assert.equal((await fixture.run()).summary.outcome, "cancelled");
+  const saved = await fixture.snapshot();
+  fixture.dependencies.signal = new AbortController().signal;
+  let pauses = 0;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(
+      message,
+      /Enter to restart the entire Issue #50, or q to exit Runner/u,
+    );
+    pauses += 1;
+    return "";
+  };
+  const submit = fixture.dependencies.terminalPlugin.onInput.bind(
+    fixture.dependencies.terminalPlugin,
+  );
+  fixture.dependencies.terminalPlugin.onInput = async (tab, text, chord) => {
+    if (text.startsWith("any-cli --resume"))
+      throw new Error("native context unavailable");
+    await submit(tab, text, chord);
+  };
+  let readStatus!: () => import("../../src/adapter.ts").RunStatus;
+  Object.assign(fixture.dependencies, {
+    async registerRun(read: typeof readStatus) {
+      readStatus = read;
+      return () => Promise.resolve();
+    },
+  });
+  fixture.state.onProbe = async (assignment) => {
+    await publish(String(assignment.path), { sessionid: "replacement-native" });
+  };
+  fixture.state.onTask = async (file) => {
+    const replacement = await fixture.snapshot();
+    assert.notEqual(replacement.execution_id, saved.execution_id);
+    const live = readStatus().issues.find(
+      ({ issue }) => issue.issueNumber === 50,
+    )!;
+    assert.equal(live.issue.executionId, replacement.execution_id);
+    assert.equal(live.issue.nativeSessionReference, "replacement-native");
+    assert.equal(live.issue.worktree, replacement.worktree);
+    assert.equal(live.issue.assignmentId, replacement.assignmentId);
+    assert.equal(live.pullRequest, undefined);
+    fixture.state.evidence.commits = committed().commits;
+    await publish(file, committed());
+  };
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
+  assert.equal(pauses, 1);
+  assert.ok(fixture.dependencies.messages.includes("unable to recover"));
+  assert.equal(
+    readStatus().issues[0]?.issue.nativeSessionReference,
+    "replacement-native",
+  );
+  assert.equal(fixture.state.probeCount, 2);
+  assert.equal(fixture.state.taskCount, 2);
   assert.deepEqual(fixture.state.cleanup, []);
 });
 

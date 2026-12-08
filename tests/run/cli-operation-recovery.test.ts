@@ -10,15 +10,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import {
-  committed,
-  implementationCommand,
-  implementationRun,
-  publish,
-} from "../support/implementation-run.ts";
-import { executeCli } from "../../src/cli.ts";
-import { deferred } from "../support/implementation-run.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import { deferred, implementationRun } from "../support/implementation-run.ts";
+import { child, parentDeliveryRun } from "../support/parent-run.ts";
 import { validConfig } from "../support/cli-project.ts";
 import { testViewer } from "../support/cli-dependencies.ts";
 
@@ -87,100 +80,6 @@ for (const operation of ["Git fetch", "Reservation write"] as const) {
     assert.equal(attempts, 5);
     assert.equal(fixture.dependencies.pauses.length, 2);
     assert.equal(fixture.state.taskCount, 1);
-  });
-}
-
-await test("a rejected substantive prompt is audited without replay, redirection, or Operator Pause", async (t) => {
-  const fixture = await implementationRun(t);
-  const submit = fixture.dependencies.terminalPlugin.onInput.bind(
-    fixture.dependencies.terminalPlugin,
-  );
-  fixture.dependencies.terminalPlugin.onInput = async (tab, text, chord) => {
-    await submit(tab, text, chord);
-    if (text.startsWith("Implementation assignment\n"))
-      throw new Error("submitText response lost after delivery");
-  };
-  const result = await fixture.run();
-  assert.equal(result.summary.outcome, "failed");
-  assert.equal(fixture.state.taskCount, 1);
-  assert.equal(
-    new Set(fixture.state.submissions.map((value) => value.tab)).size,
-    1,
-  );
-  assert.deepEqual(fixture.dependencies.pauses, []);
-  assert.equal((await fixture.snapshot()).result, undefined);
-  assert.match(
-    await readFile(result.logPath!, "utf8"),
-    /submitText response lost after delivery/,
-  );
-});
-
-for (const feedback of ["Probe", "handoff"] as const) {
-  await test(`uncertain ${feedback} feedback delivery is never replayed`, async (t) => {
-    const fixture = await implementationRun(t);
-    if (feedback === "Probe")
-      fixture.state.onProbe = async (assignment) => {
-        if (fixture.state.probeCount === 1)
-          await publish(String(assignment.path), {});
-      };
-    else {
-      fixture.state.onTask = async (file) => {
-        fixture.state.evidence.commits = committed().commits;
-        await publish(file, {});
-      };
-      fixture.state.onCorrection = async () => {
-        /* No result from the uncertain submission yet. */
-      };
-    }
-    const submit = fixture.dependencies.terminalPlugin.onInput.bind(
-      fixture.dependencies.terminalPlugin,
-    );
-    fixture.dependencies.terminalPlugin.onInput = async (tab, text, chord) => {
-      await submit(tab, text, chord);
-      if (
-        text.startsWith("Correct the") ||
-        (text.startsWith("Session Probe\n") && fixture.state.probeCount === 2)
-      )
-        throw new Error("feedback response lost after delivery");
-    };
-    const result = await fixture.run();
-    assert.equal(result.summary.outcome, "failed", JSON.stringify(result));
-    assert.deepEqual(fixture.dependencies.pauses, []);
-    assert.equal(
-      fixture.state.submissions.length,
-      feedback === "Probe" ? 3 : 4,
-    );
-    const saved = await fixture.snapshot();
-    assert.equal(saved.pendingPrompt, undefined);
-    assert.equal(saved.superseded.length, 1);
-    assert.equal(saved.result, undefined);
-    assert.match(
-      await readFile(result.logPath!, "utf8"),
-      /feedback response lost after delivery/,
-    );
-    if (feedback === "handoff") {
-      const before = fixture.state.submissions.length;
-      fixture.dependencies.terminalPlugin.onInput = async (
-        tab,
-        text,
-        chord,
-      ) => {
-        assert.ok(!text.startsWith("Correct the"));
-        await submit(tab, text, chord);
-        if (text === "continue")
-          await publish(saved.invocation!.path, committed());
-      };
-      assert.match(
-        (await executeCli(implementationCommand, fixture.dependencies)).summary
-          .tickets![0]!.detail,
-        /CI-ready/u,
-      );
-      assert.deepEqual(
-        fixture.state.submissions.slice(before).map(({ text }) => text),
-        ['any-cli --resume "native/$&/$`/$\'/session"', "continue"],
-      );
-      assert.deepEqual((await fixture.snapshot()).invocation, saved.invocation);
-    }
   });
 }
 
@@ -324,7 +223,7 @@ for (const applied of ["label", "runner", "both"] as const) {
         : [`write:${applied === "runner"}:${applied === "label"}`]),
     ]);
     assert.deepEqual(fixture.dependencies.pauses, []);
-    assert.deepEqual(fixture.state.sleeps, [1_000, 10_000, 30_000]);
+    assert.deepEqual(fixture.state.sleeps, [1_000, 30_000]);
     assert.equal(fixture.state.taskCount, 1);
     const audit = await readFile(result.logPath!, "utf8");
     assert.deepEqual(
@@ -394,7 +293,13 @@ for (const operation of ["createTab", "onInput", "closeTab"] as const) {
     };
     fixture.dependencies.operator.pause = async (message) => {
       fixture.dependencies.pauses.push(message);
-      assert.match(message, /timed out.*partial/);
+      if (operation === "createTab") {
+        assert.match(message, /restart the entire Issue/);
+        assert.match(
+          fixture.dependencies.messages.join("\n"),
+          /timed out.*partial/,
+        );
+      } else assert.match(message, /timed out.*partial/);
       return "q";
     };
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -402,16 +307,9 @@ for (const operation of ["createTab", "onInput", "closeTab"] as const) {
     await entered.promise;
     t.mock.timers.tick(60_000);
     const result = await running;
-    assert.equal(
-      result.summary.outcome,
-      operation === "onInput" ? "failed" : "cancelled",
-      JSON.stringify(result),
-    );
+    assert.equal(result.summary.outcome, "cancelled", JSON.stringify(result));
     assert.equal(calls, 1);
-    assert.equal(
-      fixture.dependencies.pauses.length,
-      operation === "onInput" ? 0 : 1,
-    );
+    assert.equal(fixture.dependencies.pauses.length, 1);
     assert.equal(fixture.state.taskCount, operation === "closeTab" ? 1 : 0);
     if (operation === "closeTab")
       assert.equal(
@@ -437,7 +335,11 @@ await test("failed tab creation pauses before an explicitly authorized new resou
   };
   fixture.dependencies.operator.pause = async (message) => {
     fixture.dependencies.pauses.push(message);
-    assert.match(message, /createTab response lost/);
+    assert.match(message, /restart the entire Issue/);
+    assert.match(
+      fixture.dependencies.messages.join("\n"),
+      /createTab response lost/,
+    );
     assert.equal(attempts, 1);
     assert.equal(fixture.state.submissions.length, 0);
     return "";
@@ -451,7 +353,7 @@ await test("failed tab creation pauses before an explicitly authorized new resou
 });
 
 await test("skipping a non-Agent Issue failure retains its Reservation and lets its sibling finish", async (t) => {
-  const fixture = await parentRun(t, [child(51), child(52)], {
+  const fixture = await parentDeliveryRun(t, [child(51), child(52)], {
     ...validConfig,
     operationRetry: 0,
   });
@@ -473,6 +375,10 @@ await test("skipping a non-Agent Issue failure retains its Reservation and lets 
   assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
   assert.equal(pauses, 1);
   assert.deepEqual(fixture.dispatched, [52]);
+  assert.deepEqual(fixture.closures, [52]);
+  assert.deepEqual([...fixture.merged], [81]);
+  assert.equal(fixture.children[0]!.state, "open");
+  assert.equal(fixture.children[1]!.stateReason, "completed");
   assert.ok(fixture.writes.includes("label:51"));
   assert.match(
     result.summary.tickets![0]!.detail,

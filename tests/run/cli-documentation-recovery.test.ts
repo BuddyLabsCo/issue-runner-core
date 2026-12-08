@@ -263,7 +263,7 @@ await test("a changed target branch starts separate documentation and retains th
   assert.equal((await fixture.run()).summary.outcome, "succeeded");
   const current = await fixture.snapshot();
   assert.notEqual(current.ticket, previous.ticket);
-  assert.notEqual(current.run_id, previous.run_id);
+  assert.notEqual(current.ownership_id, previous.ownership_id);
   assert.notEqual(current.worktree, previous.worktree);
   assert.equal(fixture.maintenance.creates, 2);
   await access(previous.worktree);
@@ -341,7 +341,7 @@ await test("unrecoverable documentation offers an explicit whole-occurrence rest
   assert.equal(fixture.maintenance.creates, 2);
   const current = await fixture.snapshot();
   assert.notEqual(current.execution_id, previous.execution_id);
-  assert.notEqual(current.run_id, previous.run_id);
+  assert.notEqual(current.ownership_id, previous.ownership_id);
   await access(previous.worktree);
   await access(previous.probe!.path);
 });
@@ -390,4 +390,67 @@ await test("a missing original documentation Worktree offers exit without openin
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   assert.equal(fixture.maintenance.creates, 1);
   assert.equal(fixture.state.taskCount, 1);
+});
+
+await test("restart after invalid delivered maintenance settles only the abandoned occurrence", async (t) => {
+  const fixture = await documentationRun(t);
+  const cleanup = fixture.dependencies.gitWorkspace.cleanupWorktree.bind(
+    fixture.dependencies.gitWorkspace,
+  );
+  fixture.dependencies.gitWorkspace.cleanupWorktree = async () => {
+    throw new Error("documentation cleanup unavailable");
+  };
+  fixture.dependencies.operator.pause = async () => "q";
+  assert.equal((await fixture.run()).summary.outcome, "cancelled");
+  const previous = await fixture.snapshot();
+  assert.equal(previous.publication?.phase, "delivered");
+  const recovery = path.join(fixture.directory, "recovery");
+  const file = path.join(
+    recovery,
+    (await readdir(recovery)).find((name) =>
+      name.endsWith("-document-50.json"),
+    )!,
+  );
+  await publish(file, { ...previous, branch: "unrelated-branch" });
+
+  let readStatus!: () => import("../../src/adapter.ts").RunStatus;
+  Object.assign(fixture.dependencies, {
+    async registerRun(read: typeof readStatus) {
+      readStatus = read;
+      return () => Promise.resolve();
+    },
+  });
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.gitWorkspace.cleanupWorktree = cleanup;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /restart the entire Documentation Maintenance/u);
+    return "";
+  };
+  let observed: import("../../src/adapter.ts").IssueStatus | undefined;
+  fixture.state.onTask = async (file) => {
+    const status = readStatus();
+    observed = status.issues.find(({ issue }) => issue.issueNumber === 50);
+    assert.equal(observed?.phase, "completed");
+    assert.equal(observed?.outcome, "failed");
+    assert.match(observed.detail!, /unable to recover/u);
+    assert.equal(
+      status.issues.find(({ issue }) => issue.issueNumber === 51)?.phase,
+      "agent",
+    );
+    fixture.state.evidence.changed = false;
+    await publish(file, noChange);
+  };
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.ok(observed);
+  assert.deepEqual(
+    readStatus().issues.find(({ issue }) => issue.issueNumber === 50),
+    observed,
+  );
+  assert.equal(
+    readStatus().issues.find(({ issue }) => issue.issueNumber === 51)?.outcome,
+    "no_change",
+  );
+  assert.equal(fixture.maintenance.creates, 2);
+  await access(previous.worktree);
 });

@@ -200,8 +200,10 @@ function validateReadiness(
   for (const file of [
     "dist/cli-entry.js",
     "dist/cli-entry.d.ts",
-    "dist/terminal.js",
-    "dist/terminal.d.ts",
+    "dist/adapter.js",
+    "dist/adapter.d.ts",
+    "dist/adapters/mcp.js",
+    "dist/adapters/mcp.d.ts",
     "prompts/implement.md",
     "templates/config.yaml",
     "skills/issue-runner-handoff/SKILL.md",
@@ -238,7 +240,7 @@ function validateReadiness(
   }
 }
 
-// Core owns installed entry, type, resource and terminal integration checks.
+// Core owns installed entry, type, resource and platform integration checks.
 function acceptCandidate(tarball: string): void {
   const accepted = execute("npm", ["run", "release:accept", "--silent"], {
     env: { ...withoutNpmToken(), RELEASE_TARBALL: resolve(tarball) },

@@ -6,7 +6,7 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 import { executeCli } from "../../src/cli.ts";
 import type { ImplementationProgress } from "../../src/recovery.ts";
-import type { CreateTabOptions } from "../../src/terminal.ts";
+import type { CreateTabOptions } from "./cli-dependencies.ts";
 import type {
   GitWorkspace,
   Ticket,
@@ -16,7 +16,7 @@ import type {
 import { createProject, validConfig } from "./cli-project.ts";
 import {
   createCliDependencies,
-  terminalModule,
+  adapterModule,
   type TestTerminal,
 } from "./cli-dependencies.ts";
 
@@ -38,6 +38,18 @@ export function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+export async function onlyRunId(directory: string): Promise<string> {
+  const logs = path.join(directory, "logs");
+  const files = await readdir(logs);
+  assert.equal(files.length, 1);
+  const first = (await readFile(path.join(logs, files[0]!), "utf8")).split(
+    "\n",
+  )[0]!;
+  const { runId } = JSON.parse(first) as { runId: string };
+  assert.ok(runId);
+  return runId;
+}
+
 export async function implementationProgress(
   directory: string,
   ticket: number,
@@ -56,7 +68,9 @@ export async function implementationRun(
   t: TestContext,
   config: typeof validConfig & {
     workflow?: { review?: boolean; maxReviewRounds?: number };
-    terminalPlugins?: Record<string, unknown>;
+    platformAdapter?: Record<string, unknown>;
+    agentRecoveryLimit?: number;
+    handoffCorrectionLimit?: number;
   } = validConfig,
 ) {
   const { root, directory } = await createProject(t, {
@@ -139,7 +153,9 @@ export async function implementationRun(
       const manual = state.manualTabs.find((tab) => tab.handle === handle);
       if (manual) {
         manual.commands.push(command);
-        return;
+        return Object.values((await snapshot()).roles).find(
+          (role) => role.resume === command,
+        )?.sessionid;
       }
       return deps.terminalPlugin.execute.call(this, handle, command);
     },
@@ -174,7 +190,7 @@ export async function implementationRun(
     ...deps,
     signal: controller.signal,
     terminalPlugin: terminal,
-    terminal: terminalModule(terminal),
+    adapter: adapterModule(terminal),
     tracker: {
       ...deps.tracker,
       async getTicket() {

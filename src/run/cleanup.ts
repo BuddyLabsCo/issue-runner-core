@@ -2,63 +2,65 @@ import { rm } from "node:fs/promises";
 import path from "node:path";
 import type { LoadedProject } from "../config.ts";
 import type { ImplementationProgress } from "../recovery.ts";
-import type { TabHandle, TerminalPlugin } from "../terminal.ts";
+import type {
+  PlatformAdapter,
+  SessionHandle,
+  SessionOptions,
+  OpenedSession,
+} from "../adapter.ts";
 import type { GitWorkspace } from "./contracts.ts";
 import type { ReadOperation } from "./discovery.ts";
 import { publishedHead, verifiedPublication } from "./publication-evidence.ts";
 import { validateNoChangeContext } from "./no-change-validation.ts";
 import { verifiedImplementation } from "./review.ts";
 
-export function executionTerminal(input: {
-  terminal: TerminalPlugin;
+export function executionAdapter(input: {
+  adapter: PlatformAdapter;
   progress: ImplementationProgress;
   read: ReadOperation;
 }) {
-  const { terminal: plugin, progress, read } = input;
-  const ownedTabs = new Set<TabHandle>();
-  const terminal: TerminalPlugin = {
-    createTab: (options) =>
-      read(
-        "create_tab",
-        options.label,
-        async () => {
-          const tab = await plugin.createTab(options);
-          ownedTabs.add(tab.handle);
-          return tab;
-        },
-        { retry: "manual" },
-      ),
-    execute(tab, command) {
-      let attempted = false;
-      let result: string | void;
-      return read(
-        "execute_agent",
-        `ticket:${progress.ticket}:${progress.phase}`,
-        async () => {
-          // Delivery may be partial: continuing after pause must not launch twice.
-          if (attempted) return result;
-          attempted = true;
-          try {
-            result = await plugin.execute(tab, command);
-            return result;
-          } catch (error) {
-            throw new Error(
-              `Agent command delivery is uncertain; inspect the retained tab before continuing. Command will not be replayed: ${error instanceof Error ? error.message : String(error)}`,
-              { cause: error },
-            );
-          }
-        },
-        { retry: "manual" },
-      );
+  const { adapter: platform, progress, read } = input;
+  const owned = new Set<SessionHandle>();
+  const launch = (
+    options: SessionOptions,
+    action: () => Promise<OpenedSession>,
+  ) =>
+    read(
+      "open_session",
+      options.label,
+      async () => {
+        const session = await action();
+        owned.add(session.handle);
+        return session;
+      },
+      { retry: "never" },
+    );
+  const adapter: PlatformAdapter = {
+    startSession: (options) =>
+      launch(options, () => platform.startSession(options)),
+    resumeSession: (options) =>
+      launch(options, () => platform.resumeSession(options)),
+    sendMessage(handle, message) {
+      if (!owned.has(handle)) throw new Error("Unknown owned Session");
+      return platform.sendMessage(handle, message);
     },
-    async closeTab(tab) {
-      if (!ownedTabs.has(tab)) throw new Error("Unknown Issue Runner Tab");
-      await plugin.closeTab(tab);
-      ownedTabs.delete(tab);
+    async closeSession(handle) {
+      if (!owned.has(handle)) throw new Error("Unknown owned Session");
+      await platform.closeSession(handle);
+      owned.delete(handle);
     },
+    ...(platform.subscribeSessionEvents
+      ? {
+          subscribeSessionEvents(handle, callback) {
+            if (!owned.has(handle)) throw new Error("Unknown owned Session");
+            return platform.subscribeSessionEvents!(handle, callback);
+          },
+        }
+      : {}),
+    dispose: () => platform.dispose(),
   };
   return {
-    terminal,
+    adapter,
     submitText: (action: () => Promise<void>) =>
       read(
         "submit_text",
@@ -67,9 +69,12 @@ export function executionTerminal(input: {
         { retry: "never" },
       ),
     async closeResidual() {
-      for (const tab of ownedTabs)
-        await read("cleanup_tab", `ticket:${progress.ticket}`, () =>
-          terminal.closeTab(tab),
+      for (const handle of owned)
+        await read(
+          "cleanup_tab",
+          `ticket:${progress.ticket}`,
+          () => adapter.closeSession(handle),
+          { gateExemption: "cleanup" },
         );
     },
   };
@@ -123,7 +128,7 @@ export async function cleanupExecution(input: {
         `ticket-${progress.ticket}`,
       ) ||
     progress.branch !==
-      `issue-runner/${progress.run_id}/ticket-${progress.ticket}` ||
+      `issue-runner/${progress.ownership_id}/ticket-${progress.ticket}` ||
     resources.some(
       (resource) =>
         !path.isAbsolute(resource.worktree) ||
@@ -185,23 +190,33 @@ export async function cleanupExecution(input: {
       (input.retainWorktree && resource.worktree === progress.worktree)
     )
       continue;
-    await read("cleanup_worktree", resource.worktree, async () => {
-      await git.cleanupWorktree({
-        checkout: loaded.config.checkout,
-        worktree: resource.worktree,
-        branch: resource.branch,
-        headSha: resource.headSha,
-      });
-      cleanup.worktrees.push(resource.worktree);
-      await persist();
-    });
+    await read(
+      "cleanup_worktree",
+      resource.worktree,
+      async () => {
+        await git.cleanupWorktree({
+          checkout: loaded.config.checkout,
+          worktree: resource.worktree,
+          branch: resource.branch,
+          headSha: resource.headSha,
+        });
+        cleanup.worktrees.push(resource.worktree);
+        await persist();
+      },
+      { gateExemption: "cleanup" },
+    );
   }
   for (const file of files) {
     if (cleanup.files.includes(file)) continue;
-    await read("cleanup_handoff", file, async () => {
-      await rm(file, { force: true });
-      cleanup.files.push(file);
-      await persist();
-    });
+    await read(
+      "cleanup_handoff",
+      file,
+      async () => {
+        await rm(file, { force: true });
+        cleanup.files.push(file);
+        await persist();
+      },
+      { gateExemption: "cleanup" },
+    );
   }
 }

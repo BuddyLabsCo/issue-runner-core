@@ -1,397 +1,428 @@
-import { randomUUID } from "node:crypto";
-import type { AgentConfig } from "../config.ts";
+import { setImmediate } from "node:timers/promises";
+import { stat } from "node:fs/promises";
+import path from "node:path";
 import type {
-  CreateTabOptions,
-  Enhancement,
-  EnhancementModule,
-  TerminalPlugin,
-} from "../terminal.ts";
+  AgentConfig,
+  AgentEvent,
+  PlatformAdapter,
+  OpenedSession,
+  SessionOptions,
+  SessionHandle,
+} from "../adapter.ts";
+import { readHandoff } from "./handoff.ts";
+import type { Clock, OperatorIO } from "../run/contracts.ts";
+import type { AssignmentSubmission } from "../recovery.ts";
 import { boundedOperation, cancellableOperation } from "../run/operations.ts";
-import type { TerminalConfirmations } from "../run/confirmations.ts";
 
-export type ConversationTab = Awaited<ReturnType<TerminalPlugin["createTab"]>>;
-
-interface TabState {
-  label: string;
-  controller: AbortController;
-  signal: AbortSignal;
-  queue: Promise<void>;
-  enhancement?: Enhancement;
-  cleanup?: () => Promise<void>;
-  stopping?: Promise<void>;
-  stopped: boolean;
-  closed: boolean;
-  monitored: boolean;
-  commanded: boolean;
-  startup?: unknown;
-  readiness?: { identity: unknown };
-  assignment?: { id: string; expectedFile: string; recoveryText: string };
-  confirmation?: { assignmentId: string; controller: AbortController };
+// A single registry covers every Issue and manual takeover in the Run.
+export function ownSessions(adapter: PlatformAdapter) {
+  const live = new Map<
+    SessionHandle,
+    {
+      closing?: Promise<void>;
+      revoked: boolean;
+      signal: AbortSignal;
+      release?: () => Promise<void>;
+      subscribing?: boolean;
+    }
+  >();
+  const open = (
+    options: SessionOptions,
+    action: () => Promise<OpenedSession>,
+  ) =>
+    boundedOperation(
+      async () => {
+        const session = await action();
+        if (
+          !session ||
+          typeof session.handle !== "object" ||
+          session.handle === null ||
+          live.has(session.handle)
+        )
+          throw new Error("Invalid or duplicate owned Session handle");
+        live.set(session.handle, { revoked: false, signal: options.signal });
+        return session;
+      },
+      "Agent Session launch is uncertain",
+      options.signal,
+    );
+  return {
+    startSession: (options) =>
+      open(options, () => adapter.startSession(options)),
+    resumeSession: (options) =>
+      open(options, () => adapter.resumeSession(options)),
+    sendMessage(handle, message) {
+      const state = live.get(handle);
+      if (!state || state.revoked)
+        throw new Error("Unknown or revoked owned Session");
+      state.signal.throwIfAborted();
+      return adapter.sendMessage(handle, message);
+    },
+    ...(adapter.subscribeSessionEvents
+      ? {
+          async subscribeSessionEvents(
+            handle: SessionHandle,
+            onEvent: (event: AgentEvent) => void,
+          ) {
+            const state = live.get(handle);
+            if (!state || state.revoked)
+              throw new Error("Unknown or revoked owned Session");
+            state.signal.throwIfAborted();
+            state.subscribing = true;
+            let unsubscribe;
+            try {
+              unsubscribe = await adapter.subscribeSessionEvents!(
+                handle,
+                (event) => {
+                  if (!state.revoked && !state.signal.aborted) onEvent(event);
+                },
+              );
+            } finally {
+              delete state.subscribing;
+            }
+            let releasing: Promise<void> | undefined;
+            return (state.release = () => {
+              state.revoked = true;
+              return (releasing ??= Promise.resolve()
+                .then(unsubscribe)
+                .catch((error: unknown) => {
+                  releasing = undefined;
+                  throw error;
+                }));
+            });
+          },
+        }
+      : {}),
+    async closeSession(handle: SessionHandle, signal?: AbortSignal) {
+      const state = live.get(handle);
+      if (!state) throw new Error("Unknown owned Session");
+      state.revoked = true;
+      if (state.subscribing)
+        throw new Error(
+          "Session subscription establishment is unresolved; retained owned Session",
+        );
+      // A timed-out caller must not release ownership before closure is acknowledged.
+      await boundedOperation(
+        () =>
+          (state.closing ??= Promise.resolve()
+            .then(async () => {
+              await state.release?.();
+              await adapter.closeSession(handle);
+            })
+            .catch((error: unknown) => {
+              delete state.closing;
+              throw error;
+            })),
+        "Session cleanup is unresolved",
+        signal,
+      );
+      if (live.get(handle) === state) live.delete(handle);
+    },
+    dispose: () => adapter.dispose(),
+  } satisfies PlatformAdapter;
 }
 
-export class NativeConversations {
-  private readonly tabs = new Map<ConversationTab, TabState>();
-  private readonly plugin: TerminalPlugin;
-  private readonly signal: AbortSignal | undefined;
-  private readonly report: (message: string) => void;
-  private readonly submitText: (action: () => Promise<void>) => Promise<void>;
-  private readonly confirmations: TerminalConfirmations | undefined;
+export class NativeConversation {
+  private readonly controller = new AbortController();
+  readonly signal: AbortSignal;
+  private opened?: OpenedSession;
+  private queue = Promise.resolve();
+  private activeHandoff?: string;
+  private observation?: Promise<Awaited<ReturnType<typeof readHandoff>>>;
+  private recheckPending = false;
+  private foregroundReadWaiting = false;
+  private ready = false;
+  private readiness = new AbortController();
+  private unsubscribe?: () => Promise<void>;
+
+  private readonly adapter: PlatformAdapter;
+
+  private readonly operator:
+    Pick<OperatorIO, "advance" | "admissionRevision"> | undefined;
 
   constructor(
-    plugin: TerminalPlugin,
+    adapter: PlatformAdapter,
     signal?: AbortSignal,
-    report: (message: string) => void = () => undefined,
-    submitText: (action: () => Promise<void>) => Promise<void> = (action) =>
-      action(),
-    confirmations?: TerminalConfirmations,
+    operator?: Pick<OperatorIO, "advance" | "admissionRevision">,
   ) {
-    this.plugin = plugin;
-    this.signal = signal;
-    this.report = report;
-    this.submitText = submitText;
-    this.confirmations = confirmations;
+    this.operator = operator;
+    this.adapter = adapter;
+    this.signal = signal
+      ? AbortSignal.any([signal, this.controller.signal])
+      : this.controller.signal;
   }
 
-  async create(
-    options: CreateTabOptions,
-    module?: EnhancementModule,
-    config?: unknown,
-  ): Promise<ConversationTab> {
-    this.signal?.throwIfAborted();
-    const controller = new AbortController();
-    const signal = AbortSignal.any([
-      controller.signal,
-      ...(this.signal ? [this.signal] : []),
-      ...(options.signal ? [options.signal] : []),
-    ]);
-    const tab = await this.plugin.createTab({ ...options, signal });
-    const state: TabState = {
-      label: options.label,
-      controller,
-      signal,
-      queue: Promise.resolve(),
-      stopped: false,
-      closed: false,
-      monitored: false,
-      commanded: false,
-    };
-    this.tabs.set(tab, state);
-    if (module) {
-      let enhancement: Enhancement | undefined;
-      const initializing = Promise.resolve().then(async () => {
-        signal.throwIfAborted();
-        const instance: unknown = await module.createEnhancement(
-          tab.io,
-          (id) => this.recover(tab, id),
-          {
-            cwd: options.cwd,
-            env: options.env,
-            enhancementPause: (id, message) =>
-              this.pause(tab, enhancement, id, message),
-          },
-          config,
-        );
-        if (typeof instance === "object" && instance !== null) {
-          const candidate = instance as Partial<Enhancement>;
-          if (typeof candidate.stop === "function")
-            state.cleanup = () => candidate.stop!();
-          if (
-            [
-              "startMonitoring",
-              "waitUntilReady",
-              "onAssignment",
-              "enhancementResume",
-              "stop",
-            ].some(
-              (method) => typeof Reflect.get(instance, method) !== "function",
-            )
-          )
-            throw new Error(
-              "Invalid enhancement: all five lifecycle methods must be callable",
-            );
-          state.enhancement = candidate as Enhancement;
-          enhancement = state.enhancement;
-        } else throw new Error("Invalid enhancement: expected an object");
+  async open(
+    options: Omit<SessionOptions, "signal" | "command">,
+    profile: AgentConfig,
+    expected?: string,
+  ) {
+    this.check();
+    if (
+      !path.isAbsolute(options.cwd) ||
+      !(await stat(options.cwd)).isDirectory()
+    )
+      throw new Error(
+        "Session requires an absolute existing stage work directory",
+      );
+    const common = { ...options, signal: this.signal };
+    const opened = await (expected === undefined
+      ? this.adapter.startSession({ ...common, command: profile.start })
+      : this.adapter.resumeSession({
+          ...common,
+          command: profile.resume.replaceAll("{sessionref}", () => expected),
+          nativeSessionReference: expected,
+        }));
+    if (!opened || typeof opened.handle !== "object" || opened.handle === null)
+      throw new Error("Invalid owned Session handle");
+    this.opened = opened;
+    this.check();
+    return opened.nativeSessionReference;
+  }
+
+  async observe(reportCleanup: (error: unknown) => void) {
+    this.check();
+    if (!this.adapter.subscribeSessionEvents) return;
+    try {
+      await boundedOperation(
+        async () => {
+          this.unsubscribe = await this.adapter.subscribeSessionEvents!(
+            this.opened!.handle,
+            (event) => {
+              if (this.signal.aborted) return;
+              if (event.type === "session_closed")
+                this.controller.abort(
+                  new Error("Agent Session unexpectedly closed"),
+                );
+              else if (event.type === "input_ready" && this.activeHandoff) {
+                this.ready = true;
+                // Read independently of the submission acknowledgement.
+                if (this.observation || this.foregroundReadWaiting)
+                  this.recheckPending = true;
+                else void this.startHandoffRead(this.activeHandoff);
+                this.readiness.abort();
+              }
+            },
+          );
+          if (this.signal.aborted)
+            await this.revokeAndUnsubscribe(reportCleanup);
+        },
+        "Session event subscription is unresolved",
+        this.signal,
+      );
+      this.check();
+    } catch (error) {
+      this.check();
+      throw new Error(`Session event subscription failed: ${String(error)}`, {
+        cause: error,
       });
-      // A cancelled factory still owns its resources until it transfers an instance.
-      void initializing
-        .then(
-          async () => {
-            if (signal.aborted) await this.stop(tab);
-          },
-          async (error: unknown) => {
-            if (signal.aborted) {
-              this.report(
-                `Late enhancement initialization failed: ${String(error)}`,
-              );
-              await this.stop(tab);
-            }
-          },
-        )
-        .catch((error: unknown) =>
-          this.report(`Enhancement cleanup failed: ${String(error)}`),
-        );
-      await cancellableOperation(() => initializing, signal);
     }
-    signal.throwIfAborted();
-    return tab;
   }
 
-  async ready(
-    tab: ConversationTab,
-    profile: AgentConfig,
-    sessionid: string | undefined,
-    baseWait: () => Promise<void>,
-  ): Promise<unknown> {
-    const state = this.state(tab);
-    const signal = state.signal;
-    signal.throwIfAborted();
-    if (state.readiness) return state.readiness.identity;
-    if (!state.monitored) {
-      if (state.enhancement)
-        await cancellableOperation(
-          () => state.enhancement!.startMonitoring(sessionid),
-          signal,
-        );
-      state.monitored = true;
+  async waitForHandoffPoll(clock: Clock) {
+    this.check();
+    if (!this.adapter.subscribeSessionEvents) {
+      await cancellableOperation(
+        () => clock.sleep(250, this.signal),
+        this.signal,
+      );
+      return;
     }
-    if (!state.commanded) {
-      state.commanded = true;
-      const startup = await this.start(tab, profile, sessionid);
-      if (startup !== undefined) state.startup = startup;
+    if (this.ready) return;
+    const readiness = this.readiness;
+    try {
+      const signal = AbortSignal.any([this.signal, readiness.signal]);
+      await cancellableOperation(() => clock.sleep(250, signal), signal);
+    } catch (error) {
+      this.check();
+      if (!readiness.signal.aborted) throw error;
+    } finally {
+      this.readiness = new AbortController();
     }
-    const identity = state.enhancement
-      ? await cancellableOperation(
-          () => state.enhancement!.waitUntilReady(),
-          signal,
-        )
-      : (await baseWait(), state.startup);
-    state.readiness = { identity };
-    return state.readiness.identity;
   }
 
-  start(
-    tab: ConversationTab,
-    profile: AgentConfig,
-    sessionid?: string,
-  ): Promise<string | void> {
-    return this.enqueue(tab, () =>
-      this.plugin.execute(
-        tab.handle,
-        sessionid === undefined
-          ? profile.start
-          : profile.resume.replaceAll("{sessionref}", () => sessionid),
-      ),
+  async unsubscribeEvents() {
+    const unsubscribe = this.unsubscribe;
+    if (!unsubscribe) return;
+    await boundedOperation(
+      unsubscribe,
+      "Session subscription cleanup is unresolved",
     );
+    if (this.unsubscribe === unsubscribe) delete this.unsubscribe;
+  }
+
+  async revokeAndUnsubscribe(reportCleanup: (error: unknown) => void) {
+    this.revoke();
+    try {
+      await this.unsubscribeEvents();
+    } catch {
+      try {
+        await this.unsubscribeEvents();
+      } catch (error) {
+        reportCleanup(error);
+      }
+    }
+  }
+
+  private startHandoffRead(file: string) {
+    this.recheckPending = false;
+    const observation = readHandoff(file);
+    this.observation = observation;
+    const finished = () => {
+      delete this.observation;
+      if (
+        this.recheckPending &&
+        !this.foregroundReadWaiting &&
+        !this.signal.aborted &&
+        this.activeHandoff
+      )
+        void this.startHandoffRead(this.activeHandoff);
+    };
+    void observation.then(finished, finished);
+    return observation;
+  }
+
+  async readAssignmentHandoff(file: string) {
+    this.foregroundReadWaiting = true;
+    try {
+      while (this.observation) await this.observation.catch(() => undefined);
+      // A publication may have changed while submission was outstanding.
+      this.check();
+      return this.startHandoffRead(file);
+    } finally {
+      this.foregroundReadWaiting = false;
+    }
   }
 
   submit(
-    tab: ConversationTab,
-    text: string,
-    assignment?: { expectedFile: string; recoveryText: string },
-  ): Promise<void> {
-    return this.submitText(() =>
-      boundedOperation(
-        () =>
-          this.enqueue(tab, async () => {
-            const state = this.state(tab);
-            if (assignment) {
-              this.endPause(state, "Assignment replaced");
-              state.assignment = { ...assignment, id: randomUUID() };
-              state.enhancement?.onAssignment({
-                id: state.assignment.id,
-                expectedFile: assignment.expectedFile,
-              });
-            }
-            await this.input(tab, text);
-          }),
-        "terminal submitText; delivery is uncertain",
-        this.state(tab).signal,
-      ),
-    );
-  }
-
-  private pause(
-    tab: ConversationTab,
-    enhancement: Enhancement | undefined,
-    assignmentId: string,
-    message: string,
-  ): void {
-    const state = this.state(tab);
-    if (
-      !this.confirmations ||
-      !enhancement ||
-      state.enhancement !== enhancement ||
-      state.signal.aborted ||
-      state.closed ||
-      state.assignment?.id !== assignmentId ||
-      state.confirmation?.assignmentId === assignmentId
-    )
-      return;
-    const controller = new AbortController();
-    const confirmation = { assignmentId, controller };
-    state.confirmation = confirmation;
-    const signal = AbortSignal.any([state.signal, controller.signal]);
-    const id = randomUUID();
-    const identity = state.label;
-    const ended = () => {
-      if (this.confirmations!.status.active?.id === id)
-        this.report(
-          `[Enhancement Pause ended] ${identity}: ${String(signal.reason)}`,
-        );
+    message:
+      | (AssignmentSubmission & { messageId: string })
+      | (() => Promise<AssignmentSubmission & { messageId: string }>),
+    shouldSend?: () => Promise<boolean>,
+    shouldDeliver?: () => Promise<boolean>,
+  ): Promise<boolean> {
+    let expired = false;
+    let acknowledged = false;
+    let startDelivery!: () => void;
+    const deliveryStarted = new Promise<void>((resolve) => {
+      startDelivery = resolve;
+    });
+    const advance = <T>(action: () => Promise<T>) =>
+      this.operator?.advance
+        ? this.operator.advance(action, undefined, this.signal)
+        : action();
+    const admitted = async (
+      guard: (() => Promise<boolean>) | undefined,
+      action: () => Promise<boolean>,
+    ): Promise<boolean> => {
+      for (;;) {
+        const revision = await advance(async () => {
+          this.check();
+          if (expired) return undefined;
+          const revision = this.operator?.admissionRevision?.() ?? 0;
+          if (guard && !(await guard())) return undefined;
+          return revision;
+        });
+        if (revision === undefined) return false;
+        const sent = await advance(async () => {
+          this.check();
+          if (expired) return false;
+          if (guard && revision !== (this.operator?.admissionRevision?.() ?? 0))
+            return undefined;
+          return action();
+        });
+        if (sent !== undefined) return sent;
+      }
     };
-    signal.addEventListener("abort", ended, { once: true });
-    void this.confirmations
-      .request({
-        id,
-        message: `[Enhancement Pause] ${identity}: ${message}\nEnter to continue. Other input is unsupported.`,
-        accepts: (response) => response === "",
-        signal,
-      })
-      .then((response) => {
-        if (state.confirmation === confirmation) delete state.confirmation;
-        if (
-          response !== "" ||
-          signal.aborted ||
-          state.closed ||
-          state.enhancement !== enhancement ||
-          state.assignment?.id !== assignmentId
-        )
-          return;
-        // Consume first: a reentrant callback may request a fresh confirmation.
-        try {
-          void Promise.resolve(
-            enhancement.enhancementResume(assignmentId),
-          ).catch(() => undefined);
-        } catch {
-          // Resume is a one-shot notification; its result cannot affect the Run.
-        }
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        signal.removeEventListener("abort", ended);
-        if (state.confirmation === confirmation) delete state.confirmation;
-      });
-  }
-
-  private endPause(state: TabState, reason: string): void {
-    state.confirmation?.controller.abort(new Error(reason));
-    delete state.confirmation;
-  }
-
-  private recover(tab: ConversationTab, id: string): Promise<void> {
-    const state = this.state(tab);
-    if (state.signal.aborted || state.assignment?.id !== id)
-      return Promise.resolve();
-    return this.enqueue(
-      tab,
-      async () => {
-        if (state.signal.aborted || state.assignment?.id !== id) return;
-        try {
-          await this.input(tab, state.assignment.recoveryText);
-        } catch (error) {
-          // Only queue-start revocation is stale success; backend errors stay errors.
-          if (state.signal.aborted && error === state.signal.reason) return;
-          throw error;
-        }
-      },
-      false,
-    );
-  }
-
-  private async input(tab: ConversationTab, text: string): Promise<void> {
-    try {
-      await tab.io.submitText(text.replace(/\r\n?/gu, "\n"));
-    } catch (error) {
-      this.state(tab).controller.abort(
-        new Error(`Terminal input failed: ${String(error)}`, { cause: error }),
-      );
-      void this.stop(tab).catch((cleanupError: unknown) =>
-        this.report(`Enhancement cleanup failed: ${String(cleanupError)}`),
-      );
-      throw error;
-    }
-  }
-
-  check(tab: ConversationTab): void {
-    this.state(tab).signal.throwIfAborted();
-  }
-
-  complete(tab: ConversationTab): Promise<void> {
-    return cancellableOperation(
-      () =>
-        this.enqueue(tab, () => {
-          this.endPause(this.state(tab), "Assignment completed");
-          delete this.state(tab).assignment;
-          return Promise.resolve();
-        }),
-      this.state(tab).signal,
-    );
-  }
-
-  stop(tab: ConversationTab): Promise<void> {
-    const state = this.state(tab);
-    this.endPause(
-      state,
-      "Enhancement stopped; Runner Tab capabilities revoked",
-    );
-    state.controller.abort(
-      new Error("Runner Tab automatic capabilities revoked"),
-    );
-    delete state.assignment;
-    if (state.stopped || !state.cleanup) return Promise.resolve();
-    state.stopping ??= Promise.resolve()
-      .then(() => state.cleanup!())
-      .then(() => {
-        state.stopped = true;
-      })
-      .finally(() => {
-        delete state.stopping;
-      });
-    return state.stopping;
-  }
-
-  async stopAll(): Promise<void> {
-    await Promise.all(
-      [...this.tabs.keys()].map(async (tab) => {
-        try {
-          await this.stop(tab);
-        } catch (error) {
-          this.report(`Enhancement cleanup failed: ${String(error)}`);
-        }
+    const queued = this.queue;
+    const next = cancellableOperation(() => queued, this.signal).then(() =>
+      admitted(shouldSend, async () => {
+        const prepared =
+          typeof message === "function" ? await message() : message;
+        const deliver = async () => {
+          this.check();
+          if (expired) return false;
+          this.activeHandoff = prepared.handoffPath;
+          this.ready = false;
+          this.recheckPending = false;
+          this.readiness = new AbortController();
+          startDelivery();
+          await this.adapter.sendMessage(this.opened!.handle, {
+            messageId: prepared.messageId,
+            assignmentId: prepared.assignmentId,
+            text: prepared.text,
+          });
+          acknowledged = true;
+          return true;
+        };
+        // Persistence can block admission or allow new evidence on a recovery path.
+        return typeof message === "function"
+          ? admitted(shouldDeliver, deliver)
+          : deliver();
       }),
     );
-  }
-
-  async close(tab: ConversationTab): Promise<void> {
-    const state = this.state(tab);
-    await this.stop(tab);
-    if (state.closed) return;
-    await this.plugin.closeTab(tab.handle);
-    state.closed = true;
-  }
-
-  private state(tab: ConversationTab): TabState {
-    const state = this.tabs.get(tab);
-    if (!state) throw new Error("Unknown Runner Tab");
-    return state;
-  }
-
-  private enqueue<T>(
-    tab: ConversationTab,
-    action: () => Promise<T>,
-    requireLive = true,
-  ): Promise<T> {
-    const state = this.state(tab);
-    // A caller timeout must not release ordering before adapter input settles.
-    const next = state.queue.then(() => {
-      if (requireLive) state.signal.throwIfAborted();
-      return action();
-    });
-    state.queue = next.then(
+    const settled = next.then(
       () => undefined,
       () => undefined,
     );
-    return next;
+    this.queue = queued.then(() => settled);
+    // An admitted deferred intent must finish persisting even on cancellation.
+    const waiting =
+      typeof message === "function"
+        ? next
+        : cancellableOperation(() => next, this.signal);
+    const outcome = Promise.race([
+      waiting,
+      deliveryStarted.then(() =>
+        boundedOperation(
+          () => next,
+          "Agent message delivery is uncertain",
+          this.signal,
+        ),
+      ),
+    ]);
+    return outcome.catch(async (error: unknown) => {
+      expired = true;
+      // An acknowledgement already settling in this turn is evidence, even on cancellation.
+      if (this.signal.aborted) {
+        await setImmediate();
+        if (acknowledged) return true;
+      }
+      throw error;
+    });
+  }
+
+  check() {
+    this.signal.throwIfAborted();
+  }
+
+  takeReadiness() {
+    const ready = this.ready;
+    this.ready = false;
+    return ready;
+  }
+
+  restoreAssignment(file: string) {
+    if (this.activeHandoff === file) return;
+    // Switching observation does not dispatch input or invalidate Session readiness.
+    this.recheckPending = false;
+    this.activeHandoff = file;
+  }
+
+  settleAssignment() {
+    this.ready = false;
+    delete this.activeHandoff;
+    this.recheckPending = false;
+    this.readiness = new AbortController();
+  }
+
+  revoke() {
+    this.controller.abort();
+  }
+
+  async close() {
+    this.revoke();
+    await this.unsubscribeEvents();
+    if (this.opened) await this.adapter.closeSession(this.opened.handle);
   }
 }

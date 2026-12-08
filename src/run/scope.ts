@@ -3,7 +3,8 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import type { LoadedProject } from "../config.ts";
 
-export const runScopeVersion = 1;
+// Version 2 uses a separate recovery namespace; legacy checkpoints stay untouched.
+export const runScopeVersion = 2;
 
 export interface RunScope {
   version: typeof runScopeVersion;

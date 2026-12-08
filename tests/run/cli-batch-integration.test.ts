@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import type { ImplementationProgress } from "../../src/recovery.ts";
 import { batchRun } from "../support/batch-integration-run.ts";
+import { observeNotifications } from "../support/scripted-adapter.ts";
 import { child, parentDeliveryRun } from "../support/parent-run.ts";
 import { validConfig } from "../support/cli-project.ts";
 import {
@@ -373,3 +374,60 @@ await test(
     assert.match(output, /Issue 52 check lookup failed/u);
   },
 );
+
+await test("an Issue-local merge skip preserves earlier delivery and lets later eligible integrations finish", async (t) => {
+  const fixture = await batchRun(t);
+  const notifications = observeNotifications(fixture.dependencies);
+  const merge = fixture.state.onMerge;
+  fixture.state.onMerge = async (number) =>
+    number === 83
+      ? { outcome: "rejected", error: new Error("Issue merge unavailable") }
+      : merge(number);
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /Issue merge unavailable/u);
+    return "s";
+  };
+
+  const result = await fixture.run();
+
+  assert.equal(result.summary.outcome, "incomplete");
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(fixture.requests, [82, 83, 83, 81]);
+  assert.deepEqual([...fixture.merged], [82, 81]);
+  for (const ticket of fixture.children) {
+    const saved = await implementationProgress(
+      fixture.directory,
+      ticket.number,
+    );
+    const skipped = saved.publication?.pullRequest?.number === 83;
+    assert.equal(ticket.state, skipped ? "open" : "closed");
+    assert.equal(ticket.stateReason, skipped ? null : "completed");
+    assert.equal(
+      saved.publication?.phase,
+      skipped ? "pending_merge" : "delivered",
+    );
+    assert.equal(
+      saved.publication?.closure?.stateReason,
+      skipped ? undefined : "completed",
+    );
+    if (skipped) {
+      assert.ok(fs.existsSync(saved.worktree));
+      assert.equal(saved.cleanup, undefined);
+      assert.ok(
+        result.summary.retainedEvidence?.some(
+          (entry) =>
+            entry.ticket === ticket.number &&
+            entry.worktrees.includes(saved.worktree),
+        ),
+      );
+    }
+  }
+  assert.equal(fixture.parent.state, "open");
+  assert.ok(
+    !notifications.some(
+      ({ notification }) =>
+        notification.type === "process" &&
+        notification.event === "batch_completed",
+    ),
+  );
+});

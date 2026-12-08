@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
-import { terminalModule } from "../support/cli-dependencies.ts";
+import { adapterModule } from "../support/cli-dependencies.ts";
 import { promptAssignment } from "../support/prompt-assignment.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -10,7 +10,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { LocalGitWorkspace } from "../../src/adapters/git-workspace.ts";
 import { executeCli } from "../../src/cli.ts";
-import type { CreateTabOptions } from "../../src/terminal.ts";
+import type { CreateTabOptions } from "../support/cli-dependencies.ts";
 import { failedCheck } from "../support/ci-repair-run.ts";
 import { publicationRun } from "../support/publication-run.ts";
 import {
@@ -185,7 +185,7 @@ for (const kind of ["ci", "conflict"] as const) {
       const tabs = new Map<object, CreateTabOptions>();
       const environments: Readonly<Record<string, string>>[] = [];
       let repairs = 0;
-      fixture.dependencies.terminal = terminalModule({
+      fixture.dependencies.adapter = adapterModule({
         ...fixture.dependencies.terminalPlugin,
         async createTab(options) {
           const tab = {};

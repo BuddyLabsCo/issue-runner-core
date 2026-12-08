@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { testEnhancements } from "./enhancements.mjs";
 import { testInstalledArtifacts } from "./installed-artifacts.mjs";
 
 /**
@@ -11,7 +16,7 @@ import { testInstalledArtifacts } from "./installed-artifacts.mjs";
  *   npm: (args: string[], cwd: string) => string,
  *   runNode: (args: string[], cwd: string, env?: NodeJS.ProcessEnv) => string }} options
  */
-export async function testTerminalCommand(
+export async function testPlatformCommand(
   t,
   { consumer, artifact, npm, runNode },
 ) {
@@ -27,33 +32,38 @@ export async function testTerminalCommand(
   writeFileSync(
     join(source, "package.json"),
     JSON.stringify({
-      name: "generic-terminal",
+      name: "generic-platform",
       version: "2.3.4",
       private: true,
       type: "module",
-      bin: { "generic-terminal": "command.js" },
+      bin: { "generic-platform": "command.mjs" },
       dependencies: { "issue-runner-core": `file:${artifact}` },
     }),
   );
-  writeFileSync(
-    join(source, "command.js"),
-    `#!/usr/bin/env node
-    import { realpathSync } from "node:fs";
-    import { fileURLToPath } from "node:url";
-    import { runCli } from "issue-runner-core/cli";
-    import * as terminal from "./terminal.js";
-    await runCli({ commandName: "generic-terminal", commandVersion: "2.3.4", terminal, terminalPackageRoot: realpathSync(fileURLToPath(new URL(".", import.meta.url))), terminalCliEntry: realpathSync(fileURLToPath(import.meta.url)) });
-  `,
+  copyFileSync(
+    new URL("../fixtures/cli-consumer.mts", import.meta.url),
+    join(consumer, "cli-consumer.mts"),
   );
-  writeFileSync(
-    join(source, "terminal.js"),
-    `
-    import { terminalContractVersion } from "issue-runner-core/terminal";
-    export const contractVersion = terminalContractVersion;
-    export async function createTerminalPlugin() {
-      throw new Error("informational commands and init must not call the factory");
-    }
-  `,
+  runNode(
+    [
+      createRequire(import.meta.url).resolve("typescript/bin/tsc"),
+      "--strict",
+      "--exactOptionalPropertyTypes",
+      "--target",
+      "ES2022",
+      "--module",
+      "NodeNext",
+      "--moduleResolution",
+      "NodeNext",
+      "--outDir",
+      "cli-output",
+      "cli-consumer.mts",
+    ],
+    consumer,
+  );
+  copyFileSync(
+    join(consumer, "cli-output/cli-consumer.mjs"),
+    join(source, "command.mjs"),
   );
   npm(["pack", "--ignore-scripts", "--pack-destination", artifacts], source);
   const tarballs = readdirSync(artifacts).filter((file) =>
@@ -74,11 +84,11 @@ export async function testTerminalCommand(
     ],
     launch,
   );
-  const plugin = join(globalRoot, "generic-terminal");
+  const platform = join(globalRoot, "generic-platform");
   const core = dirname(
     dirname(
-      createRequire(join(plugin, "package.json")).resolve(
-        "issue-runner-core/terminal",
+      createRequire(join(platform, "package.json")).resolve(
+        "issue-runner-core/adapter",
       ),
     ),
   );
@@ -97,14 +107,12 @@ export async function testTerminalCommand(
       installed.dependencies &&
       typeof installed.dependencies === "object",
   );
-  assert.deepEqual(Object.keys(installed.dependencies), ["generic-terminal"]);
-  await testEnhancements(t, { core, plugin, prefix, launch, runNode });
+  assert.deepEqual(Object.keys(installed.dependencies), ["generic-platform"]);
   await testInstalledArtifacts(t, {
     core,
-    plugin,
+    platform,
     prefix,
     launch,
     version: manifest.version,
-    runNode,
   });
 }

@@ -1,9 +1,11 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
-import { executeCli } from "../../src/cli.ts";
-import { implementationCommand } from "../support/implementation-run.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { AuditLog } from "../../src/audit.ts";
+import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
+import { integrationRun } from "../support/integration-run.ts";
 import { validConfig } from "../support/cli-project.ts";
 import {
   deferred,
@@ -11,7 +13,8 @@ import {
   implementationProgress,
   publish,
 } from "../support/implementation-run.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import { child, parentDeliveryRun, parentRun } from "../support/parent-run.ts";
+import { observeNotifications } from "../support/scripted-adapter.ts";
 
 for (const boundary of [
   "startup",
@@ -95,10 +98,18 @@ for (const boundary of [
 }
 
 await test("q in a sibling's non-Agent pause cancels pending readiness", async (t) => {
-  const fixture = await parentRun(t, [child(51), child(52)], {
+  const fixture = await parentDeliveryRun(t, [child(51), child(52)], {
     ...validConfig,
     operationRetry: 0,
   });
+  const created: string[] = [];
+  const createWorktree = fixture.dependencies.gitWorkspace.createWorktree.bind(
+    fixture.dependencies.gitWorkspace,
+  );
+  fixture.dependencies.gitWorkspace.createWorktree = async (input) => {
+    created.push(input.worktree);
+    await createWorktree(input);
+  };
   const entered = deferred<void>();
   const paused = deferred<void>();
   const release = deferred<void>();
@@ -168,6 +179,106 @@ await test("q in a sibling's non-Agent pause cancels pending readiness", async (
   }
   assert.deepEqual(submissions, [validConfig.agents.implement.start]);
   assert.deepEqual(fixture.dispatched, []);
+  const first = await running;
+  const saved = await implementationProgress(fixture.directory, 51);
+  const uncertain = await implementationProgress(fixture.directory, 52);
+  await access(saved.worktree);
+  fixture.dependencies.terminalPlugin.execute = start;
+  fixture.dependencies.gitWorkspace.inspect = inspect;
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.operator.pause = async (message) => {
+    // Retry the failed Git observation; only the sibling's uncertain launch needs a restart.
+    assert.match(
+      message,
+      /Git unavailable before dispatch|restart the entire Issue #52/u,
+    );
+    return "";
+  };
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.ok(first.summary.runId);
+  assert.ok(result.summary.runId);
+  assert.notEqual(result.summary.runId, first.summary.runId);
+  const restored = await implementationProgress(fixture.directory, 51);
+  for (const key of [
+    "ownership_id",
+    "execution_id",
+    "worktree",
+    "branch",
+    "base",
+    "reservation",
+  ] as const)
+    assert.deepEqual(restored[key], saved[key]);
+  assert.notEqual(
+    (await implementationProgress(fixture.directory, 52)).execution_id,
+    uncertain.execution_id,
+  );
+  assert.equal(
+    created.filter((worktree) => worktree === saved.worktree).length,
+    1,
+  );
+  assert.deepEqual(
+    fixture.writes.filter((write) => write.endsWith(":51")).sort(),
+    ["assignee:51", "label:51"],
+  );
+  assert.deepEqual([...fixture.dispatched].sort(), [51, 52]);
+  assert.deepEqual([...fixture.closures].sort(), [48, 51, 52]);
+  assert.equal(fixture.merged.size, 2);
+  assert.equal(
+    (await fixture.dependencies.codeHost.listPullRequests()).length,
+    2,
+  );
+});
+
+await test("cancellation before Worktree creation resumes the saved Reservation and ownership", async (t) => {
+  const fixture = await implementationRun(t);
+  const create = fixture.dependencies.gitWorkspace.createWorktree.bind(
+    fixture.dependencies.gitWorkspace,
+  );
+  fixture.dependencies.gitWorkspace.createWorktree = async () =>
+    fixture.controller.abort();
+  const first = await fixture.run();
+  assert.equal(first.summary.outcome, "cancelled");
+  const saved = await fixture.snapshot();
+  assert.equal(saved.phase, "reserved");
+  await assert.rejects(access(saved.worktree), { code: "ENOENT" });
+  fixture.dependencies.gitWorkspace.createWorktree = create;
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.operator.pause = async (message) => assert.fail(message);
+
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
+  assert.match(result.summary.tickets![0]!.detail, /CI-ready/u);
+  assert.ok(first.summary.runId);
+  assert.ok(result.summary.runId);
+  assert.notEqual(first.summary.runId, result.summary.runId);
+  const restored = await fixture.snapshot();
+  for (const key of [
+    "ownership_id",
+    "execution_id",
+    "worktree",
+    "branch",
+    "base",
+    "reservation",
+  ] as const)
+    assert.deepEqual(restored[key], saved[key]);
+  assert.equal(
+    fixture.state.events.filter((event) => event === "reserve").length,
+    1,
+  );
+  assert.equal(
+    fixture.state.events.filter((event) => event === "worktree").length,
+    1,
+  );
+  assert.equal(
+    fixture.state.events.filter((event) => event === "fetch").length,
+    1,
+  );
+  assert.equal(fixture.state.taskCount, 1);
+  assert.equal(
+    (await fixture.dependencies.codeHost.listPullRequests()).length,
+    1,
+  );
 });
 
 for (const boundary of ["Probe", "handoff"] as const) {
@@ -225,159 +336,73 @@ await test("cancellation after accepted implementation retains completion for a 
   assert.deepEqual((await fixture.snapshot()).result, saved.result);
 });
 
-await test("cancellation leaves a pending enhancement factory behind and cleans its eventual instance", async (t) => {
-  const fixture = await implementationRun(t);
-  const entered = deferred<void>();
-  const factory = deferred<import("../../src/terminal.ts").Enhancement>();
-  const stopped = deferred<void>();
-  const dependencies = {
-    ...fixture.dependencies,
-    enhancements: {
-      "custom-agent": {
-        contractVersion: 3 as const,
-        async createEnhancement() {
-          entered.resolve();
-          return factory.promise;
-        },
-      },
-    },
-  };
-  const running = executeCli(implementationCommand, dependencies);
-  await entered.promise;
-  fixture.controller.abort();
-  assert.equal((await running).summary.outcome, "cancelled");
-  assert.equal(fixture.state.tabOptions[0]!.signal?.aborted, true);
-  factory.resolve({
-    enhancementResume() {
-      return Promise.resolve();
-    },
-    async startMonitoring() {
-      assert.fail("late monitoring");
-    },
-    async waitUntilReady() {
-      assert.fail("late readiness");
-    },
-    onAssignment() {
-      assert.fail("late Assignment");
-    },
-    async stop() {
-      stopped.resolve();
+await test("an accepted end before its deferred abort cancels a successfully appended final audit", async (t) => {
+  const fixture = await integrationRun(t);
+  const events = observeNotifications(fixture.dependencies);
+  Object.assign(fixture.dependencies, {
+    waitForExit: () => assert.fail("cancelled Run must bypass the exit gate"),
+  });
+  let control!: TerminalConfirmations;
+  Object.assign(fixture.dependencies, {
+    onPauseControl(value: TerminalConfirmations) {
+      control = value;
     },
   });
-  await stopped.promise;
-  assert.equal(fixture.state.submissions.length, 0);
-  assert.equal(fixture.state.closedTabs.length, 0);
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoke the original with its instance.
+  const append = AuditLog.prototype.append;
+  t.mock.method(
+    AuditLog.prototype,
+    "append",
+    async function (this: AuditLog, event: Parameters<AuditLog["append"]>[0]) {
+      await append.call(this, event);
+      if (event.phase === "complete" && event.result === "succeeded") {
+        await control.end();
+        assert.equal(control.exitSignal.aborted, false);
+      }
+    },
+  );
+  const result = await fixture.run();
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.summary.outcome, "cancelled");
+  assert.equal(result.summary.tickets?.[0]?.status, "completed");
+  assert.equal(fixture.integrationState.requests.length, 1);
+  assert.equal(fixture.integrationState.closures, 1);
+  const records = (await readFile(result.logPath!, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { phase: string; result: string });
+  assert.equal(records.at(-1)?.phase, "complete");
+  assert.equal(records.at(-1)?.result, "cancelled");
+  assert.deepEqual(
+    events.map(({ notification }) =>
+      notification.type === "process" ? notification.event : notification.type,
+    ),
+    ["batch_completed"],
+  );
 });
 
-for (const phase of ["monitoring", "readiness"] as const) {
-  await test(`cancellation during enhancement ${phase} revokes I/O before cleanup and retains the Agent`, async (t) => {
-    const fixture = await implementationRun(t);
-    const entered = deferred<void>();
-    const pending = deferred<void>();
-    let stops = 0;
-    let commands = 0;
-    fixture.dependencies.terminalPlugin.execute = async () => {
-      commands++;
-    };
-    const dependencies = {
-      ...fixture.dependencies,
-      enhancements: {
-        "custom-agent": {
-          contractVersion: 3 as const,
-          async createEnhancement() {
-            return {
-              enhancementResume() {
-                return Promise.resolve();
-              },
-              async startMonitoring() {
-                if (phase === "monitoring") {
-                  entered.resolve();
-                  await pending.promise;
-                }
-              },
-              async waitUntilReady() {
-                entered.resolve();
-                await pending.promise;
-                return "native";
-              },
-              onAssignment() {
-                assert.fail("cancelled Assignment");
-              },
-              async stop() {
-                assert.equal(
-                  fixture.state.tabOptions[0]!.signal?.aborted,
-                  true,
-                );
-                stops++;
-              },
-            };
-          },
-        },
-      },
-    };
-    const running = executeCli(implementationCommand, dependencies);
-    await entered.promise;
-    fixture.controller.abort();
-    assert.equal((await running).summary.outcome, "cancelled");
-    pending.resolve();
-    assert.equal(stops, 1);
-    assert.equal(commands, phase === "monitoring" ? 0 : 1);
-    assert.equal(fixture.state.taskCount, 0);
-    assert.equal(fixture.state.closedTabs.length, 0);
+await test("ending a completed Run from its notification bypasses the exit gate", async (t) => {
+  const fixture = await parentRun(t, []);
+  let control!: TerminalConfirmations;
+  let waited = false;
+  Object.assign(fixture.dependencies, {
+    onPauseControl(value: TerminalConfirmations) {
+      control = value;
+    },
+    async waitForExit(signal: AbortSignal) {
+      waited = true;
+      assert.equal(signal, control.exitSignal);
+      await setImmediate();
+      assert.equal(signal.aborted, true);
+    },
   });
-}
-
-for (const failure of ["factory", "cleanup"] as const) {
-  await test(`late enhancement ${failure} failure is reported after cancelled startup`, async (t) => {
-    const fixture = await implementationRun(t);
-    const entered = deferred<void>();
-    const pending = deferred<import("../../src/terminal.ts").Enhancement>();
-    const reported = deferred<void>();
-    const write = fixture.dependencies.operator.write.bind(
-      fixture.dependencies.operator,
-    );
-    fixture.dependencies.operator.write = (message) => {
-      write(message);
-      if (message.includes(`late ${failure} failure`)) reported.resolve();
-    };
-    const dependencies = {
-      ...fixture.dependencies,
-      enhancements: {
-        "custom-agent": {
-          contractVersion: 3 as const,
-          async createEnhancement() {
-            entered.resolve();
-            return pending.promise;
-          },
-        },
-      },
-    };
-    const running = executeCli(implementationCommand, dependencies);
-    await entered.promise;
-    fixture.controller.abort();
-    assert.equal((await running).summary.outcome, "cancelled");
-    if (failure === "factory")
-      pending.reject(new Error("late factory failure"));
-    else
-      pending.resolve({
-        enhancementResume() {
-          return Promise.resolve();
-        },
-        async startMonitoring() {
-          assert.fail("late monitoring");
-        },
-        async waitUntilReady() {
-          assert.fail("late readiness");
-        },
-        onAssignment() {
-          assert.fail("late Assignment");
-        },
-        async stop() {
-          throw new Error("late cleanup failure");
-        },
-      });
-    await reported.promise;
-    assert.equal(fixture.state.submissions.length, 0);
-    assert.equal(fixture.state.closedTabs.length, 0);
-  });
-}
+  const events = observeNotifications(fixture.dependencies, () =>
+    control.end(),
+  );
+  const result = await fixture.run();
+  assert.equal(waited, true);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.summary.outcome, "no_work");
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.status?.state, "completed");
+});

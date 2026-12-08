@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -59,7 +58,7 @@ for (const [purpose, create] of [
         renderPrompt(loadPrompt("probe"), {
           correction: assigned.length
             ? renderPrompt(loadPrompt("probe-correction"), {
-                reason: "Probe requires actual native identity",
+                reason: "Probe requires actual native identity only",
               })
             : "",
           issue: "50",
@@ -76,7 +75,7 @@ for (const [purpose, create] of [
       assigned.push(file);
       paths.set(role, assigned);
       await submit(...args);
-      if (assigned.length === 1) await publish(file, { sessionid: "latest" });
+      if (assigned.length === 1) await publish(file, {});
     };
     const result = await fixture.run();
     assert.ok(
@@ -99,12 +98,13 @@ for (const [purpose, create] of [
   });
 }
 
-await test("a retained documentation Probe without a saved identity requires an explicit restart", async (t) => {
+await test("a retained documentation Probe reconciles only the current non-superseded identity", async (t) => {
   const fixture = await documentationRun(t);
   fixture.state.onProbe = async (assignment) => {
-    await publish(String(assignment.path), {
-      sessionid: fixture.state.probeCount === 1 ? "latest" : "current-native",
-    });
+    await publish(
+      String(assignment.path),
+      fixture.state.probeCount === 1 ? {} : { sessionid: "current-native" },
+    );
     if (fixture.state.probeCount === 2) fixture.controller.abort();
   };
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
@@ -114,14 +114,11 @@ await test("a retained documentation Probe without a saved identity requires an 
   assert.notEqual(before.probe!.path, before.superseded[0]);
   await publish(before.superseded[0]!, { sessionid: "superseded-native" });
   fixture.dependencies.signal = new AbortController().signal;
-  fixture.dependencies.operator.pause = async (message) => {
-    assert.match(message, /Enter to restart/u);
-    return "q";
-  };
-  const submissions = fixture.state.submissions.length;
   const result = await fixture.run();
-  assert.equal(result.summary.outcome, "cancelled");
-  assert.ok(fixture.dependencies.messages.includes("unable to recover"));
-  assert.equal(fixture.state.submissions.length, submissions);
-  assert.deepEqual(await fixture.snapshot(), before);
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  const recovered = await fixture.snapshot();
+  assert.equal(recovered.execution_id, before.execution_id);
+  assert.equal(recovered.roles.documentation?.sessionid, "current-native");
+  assert.equal(fixture.state.probeCount, 2);
+  assert.equal(fixture.state.taskCount, 1);
 });

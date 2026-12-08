@@ -3,12 +3,7 @@ import { existsSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { runIssueStage, type IssueStageContext } from "../agent/stage.ts";
-import {
-  nonempty,
-  object,
-  parseExecution,
-  readHandoff,
-} from "../agent/handoff.ts";
+import { nonempty, object, parseExecution } from "../agent/handoff.ts";
 import type {
   RepairProgress,
   ImplementationProgress,
@@ -24,6 +19,7 @@ import type {
   WorkspaceEvidence,
 } from "./contracts.ts";
 import type { ReadOperation } from "./discovery.ts";
+import type { RunContext } from "./run.ts";
 import { verifyHandoffWorkspace, verifyWorkspace } from "./verification.ts";
 import { OperationStopped, pauseForOperator } from "./operations.ts";
 import { validCiRerunCheckpoint } from "./ci-rerun.ts";
@@ -72,8 +68,13 @@ function validateRepairBudget(
       !nonempty(attempt.attempt_id) ||
       ids.has(attempt.attempt_id) ||
       attempt.worktree !==
-        path.join(loaded.directory, "worktrees", progress.run_id, suffix) ||
-      attempt.branch !== `sandcastle/run-${progress.run_id}/${suffix}` ||
+        path.join(
+          loaded.directory,
+          "worktrees",
+          progress.ownership_id,
+          suffix,
+        ) ||
+      attempt.branch !== `sandcastle/run-${progress.ownership_id}/${suffix}` ||
       !bases.has(attempt.base) ||
       (kind === "conflict" &&
         (!nonempty(attempt.targetBase) || !nonempty(attempt.conflict))) ||
@@ -166,6 +167,7 @@ export function pendingRepair(
 export async function repairPullRequest(
   input: IssueStageContext & {
     kind: "ci" | "conflict";
+    context: Pick<RunContext, "setRepairPauseContext">;
     git: GitWorkspace;
     read: ReadOperation;
     alreadyObserved?: boolean;
@@ -175,6 +177,7 @@ export async function repairPullRequest(
 ): Promise<void> {
   const { progress, read, git, kind } = input;
   const name = kind === "ci" ? "CI" : "Conflict";
+  const purpose = kind === "ci" ? "ci_repair" : "conflict_repair";
   const publication = progress.publication!;
   const budget = (publication[kind === "ci" ? "ciRepair" : "conflictRepair"] ??=
     {
@@ -193,7 +196,8 @@ export async function repairPullRequest(
       input.stopIfMerged(await input.observeHead()),
     );
   let attempt = budget.attempts.at(-1);
-  if (!pendingRepair(attempt)) {
+  const resumingRepair = pendingRepair(attempt);
+  if (!resumingRepair) {
     if (!input.alreadyObserved) await confirm();
     if (budget.consumed >= 2) {
       await pauseForOperator(
@@ -201,6 +205,7 @@ export async function repairPullRequest(
         `${name} repair failed after two attempts. Resolve ${kind === "ci" ? "checks" : "the conflict"}, then retry.`,
         input.signal,
         true,
+        { operation: `${kind}_repair` },
       );
       budget.retryAuthorized = true;
       if (kind === "ci")
@@ -218,10 +223,10 @@ export async function repairPullRequest(
       worktree: path.join(
         input.loaded.directory,
         "worktrees",
-        progress.run_id,
+        progress.ownership_id,
         `ticket-${progress.ticket}-${kind}-repair-${id}`,
       ),
-      branch: `sandcastle/run-${progress.run_id}/ticket-${progress.ticket}-${kind}-repair-${id}`,
+      branch: `sandcastle/run-${progress.ownership_id}/ticket-${progress.ticket}-${kind}-repair-${id}`,
       base:
         pushedRepairs(publication).at(-1)?.result?.commits.at(-1)?.sha ??
         publication.headSha,
@@ -247,9 +252,11 @@ export async function repairPullRequest(
       ),
     };
     budget.attempts.push(attempt);
-    await input.persist();
-  } else if (!attempt.result && !input.alreadyObserved) await confirm();
-  const repair: RepairProgress = attempt;
+  }
+  const repair = attempt!;
+  input.context.setRepairPauseContext?.({ progress, stage: purpose, repair });
+  if (!resumingRepair) await input.persist();
+  else if (!repair.result && !input.alreadyObserved) await confirm();
   if (!repair.worktreeCreated) {
     await read(
       `create_${kind}_repair_worktree`,
@@ -288,23 +295,6 @@ export async function repairPullRequest(
     throw new Error(
       `unable to recover: original ${name} repair Worktree is missing`,
     );
-  if (repair.probe && !repair.sessionid) {
-    let probe;
-    try {
-      probe = await readHandoff(repair.probe.path);
-    } catch (cause) {
-      throw new Error(
-        `unable to recover: invalid native ${name} repair Probe`,
-        {
-          cause,
-        },
-      );
-    }
-    if (!probe)
-      throw new Error(
-        `unable to recover: missing native ${name} repair identity`,
-      );
-  }
   const persist = async () => {
     if (repair.result && !repair.counted) {
       budget.consumed++;
@@ -317,7 +307,7 @@ export async function repairPullRequest(
       ...input,
       persist,
       stage: repair,
-      purpose: kind === "ci" ? "ci_repair" : "conflict_repair",
+      purpose,
       worktree: repair.worktree,
       task: (handoffPath) =>
         renderPrompt(
@@ -347,6 +337,7 @@ export async function repairPullRequest(
             evidence: await git.inspect(repair),
             ancestry: await inspectRepairAncestry(git, repair),
           }),
+          { gateExemption: "observation" },
         );
         delete repair.verificationError;
         try {
@@ -368,6 +359,7 @@ export async function repairPullRequest(
       `Issue eligibility changed before ${name} repair dispatch`,
     );
   await persist();
+  input.context.setRepairPauseContext?.(undefined);
   if (repair.verificationError || repair.result.outcome === "no_change") return;
   const resumingPush = repair.pendingPush !== undefined;
   const head = (repair.pendingPush = repair.result.commits.at(-1)!.sha);

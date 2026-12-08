@@ -140,7 +140,7 @@ await test("queue admission receives no delivery credit before the configured me
   };
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   assert.equal(fixture.integrationState.requests.length, 1);
-  assert.deepEqual(fixture.state.sleeps, [10_000, 30_000, 10_000, 5_000]);
+  assert.deepEqual(fixture.state.sleeps, [30_000, 10_000, 5_000]);
   assert.equal(
     (await fixture.snapshot()).publication?.phase,
     "merge_requested",

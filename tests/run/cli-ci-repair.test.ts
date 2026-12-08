@@ -96,7 +96,7 @@ await test("a repaired PR integrates its repaired HEAD and recovers queued and d
   assert.equal(saved.publication!.body, saved.pr_body);
   assert.deepEqual(
     fixture.publicationState.discoveries,
-    [40_000, 50_000, 50_000, 80_000],
+    [30_000, 30_000, 30_000, 60_000],
   );
   assert.equal((await run()).summary.outcome, "succeeded");
   assert.equal(requests, 1);
@@ -114,7 +114,6 @@ await test("failed required checks receive a verified fresh repair on the same P
         agent: "ci-agent",
         start: "ci-cli",
         resume: "ci-cli {sessionref}",
-        submitKey: "Shift+Enter",
       },
     },
   });
@@ -143,7 +142,7 @@ await test("failed required checks receive a verified fresh repair on the same P
     fixture.state.submissions.filter(({ text }) => text === "ci-cli").length,
     1,
   );
-  assert.deepEqual(fixture.state.sleeps, [10_000, 30_000, 10_000, 30_000]);
+  assert.deepEqual(fixture.state.sleeps, [30_000, 30_000]);
   assert.equal(fixture.workspaces.size, 1);
   assert.equal(
     saved.publication!.ciRepair!.attempts[0]!.failedChecks[0]!.link,
@@ -195,7 +194,7 @@ await test("a second CI repair starts fresh from the first repaired remote head"
   assert.notEqual(budget.attempts[0]!.sessionid, budget.attempts[1]!.sessionid);
   assert.deepEqual(
     fixture.publicationState.discoveries,
-    [40_000, 50_000, 50_000, 80_000, 90_000, 90_000, 120_000],
+    [30_000, 30_000, 30_000, 60_000, 60_000, 60_000, 90_000],
   );
   assert.match((await fixture.run()).summary.tickets![0]!.detail, /CI-ready/u);
   assert.equal(fixture.publicationState.pushes, 3);

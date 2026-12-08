@@ -1,3 +1,7 @@
+import {
+  validateAssignmentBudget,
+  validSubmission,
+} from "../agent/submission.ts";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { copyFile } from "node:fs/promises";
@@ -5,6 +9,7 @@ import { existsSync } from "node:fs";
 import type { LoadedProject } from "../config.ts";
 import {
   checkpointVersion,
+  executionCheckpointPath,
   sameRepositoryName,
   type ImplementationProgress,
 } from "../recovery.ts";
@@ -14,7 +19,11 @@ import {
   parsePRExecution,
   readHandoff,
 } from "../agent/handoff.ts";
-import { validateNativeSessions } from "../agent/native-identity.ts";
+import {
+  isCurrentProbePath,
+  pendingProbe,
+  validateNativeSessions,
+} from "../agent/native-identity.ts";
 import { validateReviewContext } from "./review.ts";
 import { validateNoChangeContext } from "./no-change-validation.ts";
 import { validateRepairContext } from "./repair.ts";
@@ -64,12 +73,13 @@ export function recoverIssue(
         await restartUnrecoverable(
           context.operator,
           `Issue #${number}`,
+          error.message,
           context.signal,
         );
-        const file = path.join(
+        const file = executionCheckpointPath(
           loaded.directory,
-          "recovery",
-          `${context.inputHash}-${number}.json`,
+          context.inputHash,
+          number,
         );
         const archive = `${file}.${randomUUID()}.retained`;
         // Keep recovery ownership until the replacement saves its first checkpoint.
@@ -81,7 +91,7 @@ export function recoverIssue(
         context.retained?.set(archive, context.retained.get(file));
         attempt = {
           ...attempt,
-          context: { ...context, runId: randomUUID() },
+          context: { ...context, ownershipId: randomUUID() },
         };
         restarting = true;
         action = start;
@@ -94,6 +104,7 @@ export function recoverIssue(
 export async function restartUnrecoverable(
   operator: OperatorIO,
   scope: string,
+  reason: string,
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
@@ -103,6 +114,9 @@ export async function restartUnrecoverable(
     const response = await operator.pause(
       `Enter to restart the entire ${scope}, or q to exit Runner.`,
       signal,
+      scope.startsWith("Issue #") ? "" : undefined,
+      false,
+      { action: "restart", operation: "restart_unrecoverable", reason },
     );
     signal?.throwIfAborted();
     if (response === "q" || response === null)
@@ -123,7 +137,7 @@ export function recoveringRead(input: {
     return input.read(operation, target, action, {
       operator: input.operator,
       ...(progress &&
-      operation !== "save_implementation_checkpoint" &&
+      settings?.gateExemption !== "persistence" &&
       settings?.retry !== "never"
         ? {
             recovery: {
@@ -146,7 +160,7 @@ export async function restoreExecution(input: {
   repository: string;
   targetBranch: string;
   documentation: boolean;
-  runId: string;
+  ownershipId: string;
   inputHash: string;
   now: number;
   scope: RunScope;
@@ -161,7 +175,7 @@ export async function restoreExecution(input: {
     repository,
     targetBranch,
     documentation,
-    runId,
+    ownershipId,
   } = input;
   const purpose = documentation ? "documentation" : "implement";
   try {
@@ -184,16 +198,25 @@ export async function restoreExecution(input: {
               nonempty(reservation[key]),
             )) ||
         !nonempty(saved.execution_id) ||
-        !nonempty(saved.run_id) ||
+        !nonempty(saved.ownership_id) ||
         !nonempty(saved.worktree) ||
         !path.isAbsolute(saved.worktree) ||
-        !nonempty(saved.branch) ||
+        saved.worktree !==
+          path.join(
+            loaded.directory,
+            "worktrees",
+            saved.execution_id,
+            `ticket-${number}`,
+          ) ||
+        saved.branch !==
+          `issue-runner/${saved.ownership_id}/ticket-${number}` ||
         !nonempty(saved.base) ||
         (![
           "implementing",
           "documenting",
           "worktree_created",
-          ...(documentation ? ["reserved", "probing"] : []),
+          "reserved",
+          "probing",
         ].includes(String(saved.phase)) &&
           saved.result === undefined) ||
         ![
@@ -202,7 +225,8 @@ export async function restoreExecution(input: {
           "documenting",
           "documentation_completed",
           "worktree_created",
-          ...(documentation ? ["reserved", "probing"] : []),
+          "reserved",
+          "probing",
           "reviewing",
           "review_completed",
           "fixing_review",
@@ -219,12 +243,38 @@ export async function restoreExecution(input: {
         );
       const roles = object(saved.roles);
       const implement = object(roles[purpose] ?? {});
+      const reserved = saved.phase === "reserved";
+      const owned = (value: unknown): value is string =>
+        nonempty(value) &&
+        path.isAbsolute(value) &&
+        path.dirname(value) === path.join(loaded.directory, "handoffs");
+      const restored = saved as unknown as ImplementationProgress;
+      const probing = saved.phase === "probing";
+      if (
+        probing &&
+        (saved.invocation !== undefined ||
+          saved.result !== undefined ||
+          saved.assignmentId !== undefined ||
+          saved.pendingPrompt !== undefined ||
+          saved.publication !== undefined ||
+          saved.noChange !== undefined ||
+          saved.noChangeClosure !== undefined ||
+          saved.reviews !== undefined ||
+          Object.keys(roles).some((role) => role !== purpose) ||
+          saved.pr_title !== undefined ||
+          saved.pr_body !== undefined ||
+          saved.cleanup !== undefined ||
+          !restored.probe ||
+          (!pendingProbe(restored) && !nonempty(implement.sessionid)))
+      )
+        throw new Error(
+          "unable to recover: invalid pre-Assignment Probe checkpoint",
+        );
       const early =
-        (documentation &&
-          ["reserved", "worktree_created", "probing"].includes(
-            String(saved.phase),
-          )) ||
-        (saved.phase === "worktree_created" && nonempty(implement.sessionid));
+        reserved ||
+        probing ||
+        (saved.phase === "worktree_created" &&
+          (documentation || nonempty(implement.sessionid)));
       const invocation = object(saved.invocation ?? {});
       if (
         ((!early || saved.result !== undefined) &&
@@ -234,13 +284,64 @@ export async function restoreExecution(input: {
             path.dirname(invocation.path) !==
               path.join(loaded.directory, "handoffs"))) ||
         (saved.pendingPrompt !== undefined && !nonempty(saved.pendingPrompt)) ||
-        !Array.isArray(saved.superseded)
+        !Array.isArray(saved.superseded) ||
+        !saved.superseded.every(owned) ||
+        (restored.probe !== undefined &&
+          !isCurrentProbePath(
+            restored.probe.path,
+            loaded.directory,
+            number,
+            purpose,
+            restored.superseded,
+          ))
       )
         throw new Error(
           "unable to recover: missing native implementation context",
         );
-      const restored = saved as unknown as ImplementationProgress;
-      await validateNativeSessions(restored, loaded);
+      if (
+        reserved &&
+        (Object.keys(roles).length > 0 ||
+          (saved.superseded as unknown[]).length > 0 ||
+          [
+            "probe",
+            "invocation",
+            "pendingPrompt",
+            "sessionid",
+            "launchPending",
+            "assignmentId",
+            "uncertainSubmission",
+            "budget",
+            "manualProbe",
+            "resume",
+            "result",
+            "pr_title",
+            "pr_body",
+            "publication",
+            "reviews",
+            "noChange",
+            "noChangeClosure",
+            "cleanup",
+          ].some((key) => saved[key] !== undefined))
+      )
+        throw new Error(
+          "unable to recover: reserved checkpoint contains Agent or delivery progress",
+        );
+      if (restored.manualProbe !== undefined) {
+        const probe = object(restored.manualProbe);
+        if (
+          !restored.result ||
+          !owned(probe.path) ||
+          !path.basename(probe.path).startsWith(`${number}-manual-probe-`) ||
+          !probe.path.endsWith(".json") ||
+          !nonempty(probe.assignmentId) ||
+          !validSubmission(
+            probe.uncertainSubmission,
+            probe.assignmentId,
+            probe.path,
+          )
+        )
+          throw new Error("unable to recover: invalid manual Probe checkpoint");
+      }
       if (restored.result !== undefined) {
         restored.result = parsePRExecution(JSON.stringify(restored.result));
         if (
@@ -253,24 +354,10 @@ export async function restoreExecution(input: {
       }
 
       if (documentation) {
-        const owned = (value: unknown): value is string =>
-          nonempty(value) &&
-          path.isAbsolute(value) &&
-          path.dirname(value) === path.join(loaded.directory, "handoffs");
         if (
-          saved.run_id !== runId ||
-          saved.worktree !==
-            path.join(
-              loaded.directory,
-              "worktrees",
-              restored.execution_id,
-              `ticket-${number}`,
-            ) ||
-          saved.branch !== `issue-runner/${restored.run_id}/ticket-${number}` ||
+          saved.ownership_id !== ownershipId ||
           saved.reviews !== undefined ||
           saved.noChange !== undefined ||
-          !restored.superseded.every(owned) ||
-          (restored.probe !== undefined && !owned(restored.probe.path)) ||
           (restored.invocation !== undefined &&
             (!nonempty(restored.invocation.invocation_id) ||
               !owned(restored.invocation.path))) ||
@@ -300,6 +387,7 @@ export async function restoreExecution(input: {
         validateReviewContext(restored, loaded);
       }
       validateRepairContext(restored, loaded);
+      await validateNativeSessions(restored, loaded);
       validateRetryProgress(restored);
       applyCurrentTimeouts(restored, loaded, input.now);
       return restored;
@@ -358,8 +446,35 @@ function validateRetryProgress(progress: ImplementationProgress): void {
       ...(progress.publication?.ciRepair?.attempts ?? []),
       ...(progress.publication?.conflictRepair?.attempts ?? []),
     ];
+    validateAssignmentBudget(progress.manualProbe);
     // Ignore obsolete Agent policy without discarding unrelated saved progress.
     for (const stage of stages) {
+      validateAssignmentBudget(stage);
+      validateAssignmentBudget(stage.probe);
+      if (stage.assignmentId !== undefined && !nonempty(stage.assignmentId))
+        throw new Error(
+          "unable to recover: invalid persisted Assignment identity",
+        );
+      for (const [pending, id, file] of [
+        [stage.uncertainSubmission, stage.assignmentId, stage.invocation?.path],
+        [
+          stage.probe?.uncertainSubmission,
+          stage.probe?.assignmentId,
+          stage.probe?.path,
+        ],
+      ] as const) {
+        if (pending === undefined) continue;
+        if (
+          stage.result !== undefined ||
+          !validSubmission(pending, id, file) ||
+          stage.superseded.some((superseded) => superseded === file) ||
+          (pending === stage.uncertainSubmission &&
+            stage.pendingPrompt !== undefined)
+        )
+          throw new Error(
+            "unable to recover: invalid persisted uncertain submission",
+          );
+      }
       for (const key of [
         "corrections",
         "correctionNotBefore",
@@ -381,6 +496,8 @@ function validateRetryProgress(progress: ImplementationProgress): void {
         throw new Error("invalid operation budget or delay");
     }
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith("unable to recover"))
+      throw error;
     throw new Error("unable to recover: invalid retry progress", {
       cause: error,
     });

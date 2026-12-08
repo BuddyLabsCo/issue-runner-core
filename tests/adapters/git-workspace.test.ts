@@ -82,3 +82,42 @@ await executableTest(
     ]);
   },
 );
+
+await executableTest(
+  "concurrent Worktree creation waits even when an add fails",
+  async (t) => {
+    const bin = await installFakeGit(t);
+    const checkout = await mkdtemp(path.join(tmpdir(), "core-git-add-"));
+    t.after(() => rm(checkout, { recursive: true, force: true }));
+    await writeFile(
+      path.join(bin, "git"),
+      "#!/usr/bin/env node\n" +
+        [
+          'const fs = require("node:fs");',
+          'fs.mkdirSync("adding");',
+          "setTimeout(() => {",
+          '  fs.rmdirSync("adding");',
+          '  if (process.argv.includes("first")) {',
+          '    console.error("scripted add failure");',
+          "    process.exitCode = 1;",
+          "  }",
+          "}, 500);",
+        ].join("\n"),
+      { mode: 0o700 },
+    );
+    const workspace = new LocalGitWorkspace();
+    const results = await Promise.allSettled(
+      ["first", "second"].map((branch) =>
+        workspace.createWorktree({
+          checkout,
+          branch,
+          worktree: path.join(checkout, branch),
+          base: "a".repeat(40),
+        }),
+      ),
+    );
+    assert.equal(results[0]?.status, "rejected");
+    assert.match(String(results[0].reason), /scripted add failure/u);
+    assert.equal(results[1]?.status, "fulfilled");
+  },
+);

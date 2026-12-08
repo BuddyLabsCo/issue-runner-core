@@ -1,3 +1,4 @@
+import { renameSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -9,7 +10,20 @@ import type {
 } from "./run/contracts.ts";
 import type { RunScope } from "./run/scope.ts";
 
-export const checkpointVersion = 1;
+export const checkpointVersion = 2;
+
+export function executionCheckpointPath(
+  directory: string,
+  inputHash: string,
+  number: number,
+  documentation = false,
+): string {
+  return path.join(
+    directory,
+    "recovery",
+    `${inputHash}-${documentation ? "document-" : ""}${number}.json`,
+  );
+}
 
 export function sameRepositoryName(value: unknown, expected: string): boolean {
   return (
@@ -21,7 +35,6 @@ export function sameRepositoryName(value: unknown, expected: string): boolean {
 
 export interface NativeSession {
   sessionid: string;
-  agent: string;
   resume: string;
 }
 
@@ -49,11 +62,42 @@ export interface ReviewResult {
   findings_file: string | null;
 }
 
-export interface StageProgress<R> {
+export interface AssignmentSubmission {
+  assignmentId: string;
+  handoffPath: string;
+  text: string;
+}
+
+export interface UncertainSubmission extends AssignmentSubmission {
+  messageId: string;
+  error: string;
+}
+
+export type FollowupKind = "recovery" | "correction";
+
+export interface AssignmentBudget {
+  recovery: number;
+  correction: number;
+  exhausted?: FollowupKind;
+}
+
+export interface SubmissionProgress {
+  budget?: AssignmentBudget;
+  uncertainSubmission?: UncertainSubmission;
+}
+
+export interface ProbeProgress extends SubmissionProgress {
+  completed?: boolean;
+  path: string;
+  assignmentId?: string;
+}
+
+export interface StageProgress<R> extends SubmissionProgress {
   sessionid?: string;
-  agent?: string;
+  launchPending?: boolean;
+  assignmentId?: string;
   resume?: string;
-  probe?: { path: string };
+  probe?: ProbeProgress;
   invocation?: Invocation;
   pendingPrompt?: string;
   result?: R;
@@ -98,11 +142,12 @@ export interface ImplementationProgress extends StageProgress<PRExecutionResult>
   checkpoint_version: typeof checkpointVersion;
   run_scope: RunScope;
   operations?: Record<string, OperationProgress>;
+  manualProbe?: ProbeProgress;
   reservation?: ReservationIdentity;
   purpose?: "documentation";
   noChangeClosure?: "pending" | "completed";
   noChange?: NoChangeProgress;
-  run_id: string;
+  ownership_id: string;
   run_arguments: readonly string[];
   input_hash: string;
   execution_id: string;
@@ -210,20 +255,21 @@ export interface RepairProgress extends StageProgress<ExecutionResult> {
 export interface BatchProgress {
   checkpoint_version: typeof checkpointVersion;
   run_scope: RunScope;
-  run_id: string;
+  ownership_id: string;
   run_arguments: readonly string[];
   input_hash: string;
   repository: string;
   target_branch: string;
   tickets: number[];
   completed?: boolean;
+  deliveredWork?: true;
   documentation?: string;
 }
 
 export interface MaintenanceProgress {
   checkpoint_version: typeof checkpointVersion;
   run_scope: RunScope;
-  run_id: string;
+  ownership_id: string;
   run_arguments: readonly string[];
   input_hash: string;
   repository: string;
@@ -234,11 +280,32 @@ export interface MaintenanceProgress {
   batch?: string;
 }
 
+function checkpointData(
+  file: string,
+  progress: ImplementationProgress | BatchProgress | MaintenanceProgress,
+) {
+  return {
+    temp: `${file}.tmp`,
+    text: `${JSON.stringify(progress, null, 2)}\n`,
+  };
+}
+
 export async function saveProgress(
   file: string,
   progress: ImplementationProgress | BatchProgress | MaintenanceProgress,
 ): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(`${file}.tmp`, `${JSON.stringify(progress, null, 2)}\n`);
-  await rename(`${file}.tmp`, file);
+  const { temp, text } = checkpointData(file, progress);
+  await writeFile(temp, text);
+  await rename(temp, file);
+}
+
+// Commit uncertainty in the admitted turn; the retryable checkpoint already created the directory.
+export function saveDispatchProgress(
+  file: string,
+  progress: ImplementationProgress,
+): undefined {
+  const { temp, text } = checkpointData(file, progress);
+  writeFileSync(temp, text);
+  renameSync(temp, file);
 }

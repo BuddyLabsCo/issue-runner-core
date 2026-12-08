@@ -1,12 +1,60 @@
+import path from "node:path";
 import type { AgentConfig, LoadedProject } from "../config.ts";
 import type {
   ImplementationProgress,
   NativeSession,
   RepairProgress,
+  StageProgress,
 } from "../recovery.ts";
 import { nonempty, object, readHandoff } from "./handoff.ts";
 
 type NativeRole = "implement" | "review" | "documentation";
+
+export function isNativeSessionReference(
+  ref: unknown,
+  progress: ImplementationProgress,
+  runId: string,
+): ref is string {
+  return (
+    nonempty(ref) &&
+    ![
+      runId,
+      progress.execution_id,
+      progress.ownership_id,
+      "latest",
+      "last",
+    ].includes(ref)
+  );
+}
+
+export function verifyNativeIdentity(
+  ref: unknown,
+  expected: string | undefined,
+  progress: ImplementationProgress,
+  runId: string,
+): string {
+  if (
+    !isNativeSessionReference(ref, progress, runId) ||
+    (expected !== undefined && expected !== ref)
+  ) {
+    const describe = (value: unknown) =>
+      typeof value === "string"
+        ? JSON.stringify(value).replace(
+            /[\u007f-\u009f\u2028\u2029]/gu,
+            (character) =>
+              "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+          )
+        : value === null ||
+            typeof value === "number" ||
+            typeof value === "boolean"
+          ? String(value)
+          : typeof value;
+    throw new Error(
+      `unable to recover: Invalid native session identity: expected ${expected === undefined ? "actual native ref" : describe(expected)}, observed ${describe(ref)}`,
+    );
+  }
+  return ref;
+}
 
 export function nativeSession(
   profile: AgentConfig,
@@ -14,7 +62,6 @@ export function nativeSession(
 ): NativeSession {
   return {
     sessionid,
-    agent: profile.agent,
     resume: profile.resume.replaceAll("{sessionref}", () => sessionid),
   };
 }
@@ -28,11 +75,7 @@ function assertNativeSession(
   const expected = nonempty(sessionid)
     ? nativeSession(profile, sessionid)
     : undefined;
-  if (
-    expected === undefined ||
-    saved.agent !== expected.agent ||
-    saved.resume !== expected.resume
-  )
+  if (expected === undefined || saved.resume !== expected.resume)
     throw new Error(
       `unable to recover: native ${label} conversation identity changed; restart to use the current Agent configuration`,
     );
@@ -76,24 +119,54 @@ function futureReview(
   return max === undefined || last.round < max;
 }
 
-async function hasStageEvidence(
-  stage: { probe?: { path: string }; invocation?: unknown } | undefined,
+export function pendingProbe(stage: Partial<StageProgress<unknown>>): boolean {
+  return (
+    stage.launchPending === true &&
+    stage.probe !== undefined &&
+    stage.sessionid === undefined &&
+    stage.resume === undefined &&
+    stage.invocation === undefined &&
+    stage.result === undefined &&
+    stage.assignmentId === undefined &&
+    stage.pendingPrompt === undefined
+  );
+}
+
+export function isCurrentProbePath(
+  file: unknown,
+  directory: string,
+  ticket: number,
+  purpose: string,
+  superseded: readonly string[],
+): file is string {
+  return (
+    nonempty(file) &&
+    path.isAbsolute(file) &&
+    path.dirname(file) === path.join(directory, "handoffs") &&
+    path.basename(file).startsWith(`${ticket}-${purpose}-probe-`) &&
+    !superseded.includes(file)
+  );
+}
+
+async function requiresSavedIdentity(
+  stage: Partial<StageProgress<unknown>> | undefined,
 ): Promise<boolean> {
   if (stage === undefined) return false;
-  if (stage.invocation !== undefined) return true;
+  if (stage.invocation !== undefined || stage.result !== undefined) return true;
+  if (pendingProbe(stage)) return false;
   if (stage.probe === undefined) return false;
   return (await readHandoff(stage.probe.path)) !== undefined;
 }
 
-async function hasNativeEvidence(
+async function requiresSavedRoleIdentity(
   progress: ImplementationProgress,
   role: NativeRole,
 ): Promise<boolean> {
-  if (role === "documentation") return hasStageEvidence(progress);
+  if (role === "documentation") return requiresSavedIdentity(progress);
   if (role === "review") {
-    if (await hasStageEvidence(progress.noChange?.review)) return true;
+    if (await requiresSavedIdentity(progress.noChange?.review)) return true;
     for (const round of progress.reviews ?? [])
-      if (await hasStageEvidence(round)) return true;
+      if (await requiresSavedIdentity(round)) return true;
     return false;
   }
   for (const stage of [
@@ -101,7 +174,7 @@ async function hasNativeEvidence(
     progress.noChange?.fix,
     ...(progress.reviews ?? []).map((round) => round.fix),
   ])
-    if (await hasStageEvidence(stage)) return true;
+    if (await requiresSavedIdentity(stage)) return true;
   return false;
 }
 
@@ -135,7 +208,7 @@ export async function validateNativeSessions(
         `unable to recover: native ${role} conversation identity changed; restart to use the current Agent configuration`,
       );
     if (saved !== undefined) assertNativeSession(object(saved), profile, role);
-    else if (await hasNativeEvidence(progress, role))
+    else if (await requiresSavedRoleIdentity(progress, role))
       throw new Error(
         `unable to recover: native ${role} conversation identity is missing; restart to use the current Agent configuration`,
       );
@@ -152,7 +225,7 @@ export async function validateNativeSessions(
       const saved = object(attempt) as Partial<RepairProgress>;
       if (saved.result !== undefined) continue;
       if (saved.sessionid === undefined) {
-        if (await hasStageEvidence(saved))
+        if (await requiresSavedIdentity(saved))
           throw new Error(
             `unable to recover: native ${kind} conversation identity is missing; restart to use the current Agent configuration`,
           );

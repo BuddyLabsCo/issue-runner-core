@@ -1,7 +1,7 @@
 {
   "name": "issue-runner-core",
   "version": "1.0.13",
-  "description": "Issue Runner CLI startup and public terminal plugin contract",
+  "description": "Issue Runner workflow engine and public platform integration contracts",
   "keywords": [
     "issue-runner",
     "github",
@@ -18,13 +18,17 @@
   ],
   "type": "module",
   "exports": {
-    "./terminal": {
-      "types": "./dist/terminal.d.ts",
-      "default": "./dist/terminal.js"
+    "./adapter": {
+      "types": "./dist/adapter.d.ts",
+      "default": "./dist/adapter.js"
     },
     "./cli": {
       "types": "./dist/cli-entry.d.ts",
       "default": "./dist/cli-entry.js"
+    },
+    "./mcp": {
+      "types": "./dist/adapters/mcp.d.ts",
+      "default": "./dist/adapters/mcp.js"
     }
   },
   "files": [
@@ -41,6 +45,7 @@
   "packageManager": "npm@11.6.2",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "check": "npm run format:check && npm run lint && npm run typecheck",
     "format": "prettier --write \"**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}\" --no-error-on-unmatched-pattern",
     "format:check": "prettier --check \"**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}\" --no-error-on-unmatched-pattern",
@@ -64,6 +69,7 @@
     "typescript-eslint": "8.70.0"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "cac": "7.0.0",
     "yaml": "2.9.1"
   },

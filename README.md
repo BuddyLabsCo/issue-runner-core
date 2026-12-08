@@ -2,12 +2,7 @@
 
 Issue Runner coordinates AI work on GitHub Issues: it selects eligible work, creates isolated Worktrees, verifies commits, publishes pull requests, waits for checks, and coordinates integration and Issue closure. AI focus on implementation, Review, and repairs; Runner handles the workflow.
 
-Core is a library only. You need to install terminal multiplexer plugin to start Issue Runner, e.g. [issue-runner-herdr](https://github.com/BuddyLabsCo/issue-runner-herdr)  
-You can use issue runner with any AI agent cli supporting interactive session, e.g. claude, pi, codex, codebuddy, etc...
-
-## What it can do?
-Automatically resolve your issue list via interactive AI session.
-![Issue Runner demo](docs/assets/demo.gif)
+Core is a library, not an executable. Install a platform package that implements the [public integration contract](docs/terminal-contract.md). The platform owns its command, native Agent Sessions, and Supervisor integration. Core owns the delivery workflow.
 
 ## Workflow overview
 
@@ -30,11 +25,13 @@ flowchart TD
         R44 -- Passed --> PR44["Publish PR"] --> C44["Wait for checks"]
         C44 -- Failed --> CI44["AI: repair CI"] --> C44
     end
-    C43 & C44 -- Ready --> G["Wait until every Batch PR is ready"]
-    G --> M["Integrate PRs serially"]
+    C43 & C44 --> G["Wait for all Batch preparation attempts to settle"]
+    G --> M["Integrate eligible PRs serially"]
     M -- Conflict --> MC["AI: repair conflict"] --> M
     M -- Merged --> T["Confirm Issue closure; clean successful resources"]
-    T --> D["Create Maintenance Ticket triggered by #44"]
+    T --> B{"All Batch members resolved?"}
+    B -- No --> S["Stop Run; retain unresolved work"]
+    B -- Yes --> D["Create Maintenance Ticket triggered by #44"]
     D --> U["AI: update documentation"] --> Q{"Documentation changed?"}
     Q -- Yes --> DP["Publish documentation PR"] --> DC["Wait for checks"]
     DC -- Failed --> DCI["AI: repair CI"] --> DC
@@ -55,20 +52,22 @@ flowchart TD
     T45 --> F["Rescan children; close Parent #42"]
 ```
 
+Failed or incomplete Issues block Batch completion and later Batches, not eligible sibling integrations.
+
 Review can be disabled. An ordinary Issue with no changes receives no delivery credit; verified documentation with no changes closes its Maintenance Ticket without a PR. Unfinished work retains its resources.
 
 </details>
 
 ## Prerequisites
 
-Prepare these on the machine and in the shell that runs the terminal command:
+Prepare these on the machine and in the shell that runs the platform command:
 
 - Node.js 22.18.0 or later and npm 11 or later, including subsequent major versions
 - Git with Worktree support and a commit identity visible in every Agent terminal
 - An absolute-path repository checkout whose `origin` matches the Project repository, with working fetch and push access
 - GitHub CLI (`gh`) on `PATH`, authenticated for Issues, PRs, checks, and merges
 - An installed, authenticated Agent CLI for every configured role, with its own skills, native permissions, and required tools
-- A supported terminal multiplexer plugin, e.g. [issue-runner-herdr](https://github.com/BuddyLabsCo/issue-runner-herdr) which use herdr as issue-runner-core environment
+- A platform package compatible with Core’s Adapter contract version 1. Platform migration and installation instructions belong to that package.
 
 ### Git and GitHub authentication
 
@@ -93,7 +92,7 @@ Grant that identity read access to repository metadata and the permissions below
 
 ### macOS and Linux
 
-Install those tools, then verify them in the shell inside your selected terminal:
+Install those tools, then verify them in the shell that runs your platform CLI:
 
 ```sh
 node --version          # At least 22.18.0
@@ -104,7 +103,6 @@ codex --version         # AI agent cli tool you will use
 git config --global user.name 'Your Name'
 git config --global user.email 'you@example.com'
 gh auth status          # Run gh auth login if not authenticated
-npm install --global issue-runner-herdr # Installs Core transitively
 ```
 
 ### Windows
@@ -120,7 +118,6 @@ codex --version         # Repeat for each Agent CLI you configure
 git config --global user.name 'Your Name'
 git config --global user.email 'you@example.com'
 gh auth status          # Run gh auth login if not authenticated
-npm install --global issue-runner-herdr # Installs Core transitively
 ```
 
 ### Install the handoff skill
@@ -129,24 +126,15 @@ Install the bundled [issue-runner-handoff](skills/issue-runner-handoff/SKILL.md)
 
 Runner workflow context handover is based on this skill, make sure it's accessible in your ai agent.
 
-### Optional Agent enhancements
-
-Base startup works without an enhancement.  
-You can install [issue-runner-agent-codex](https://github.com/BuddyLabsCo/issue-runner-agent-codex) for extra codex auto-recover ability
-
-```sh
-npm install --global issue-runner-agent-codex
-```
-
 ## Getting started
 
-Use the runner in a clean folder.
+Install your platform package according to its instructions. Replace `issue-runner-platform` below with its executable name. Run the command in a clean folder.
 
 ```sh
-issue-runner-herdr --help          # Command overview; -h also works
-issue-runner-herdr --version       # Terminal command and loaded Core versions
-issue-runner-herdr run --help      # Run selectors and options
-issue-runner-herdr init --project my-project # Creates config and three prompts template
+issue-runner-platform --help          # Command overview; -h also works
+issue-runner-platform --version       # Platform command and loaded Core versions
+issue-runner-platform run --help      # Run selectors and options
+issue-runner-platform init --project my-project # Creates config and three prompts template
 ```
 
 Edit `my-project/config.yaml` using its comments, replace its placeholders, and adapt the Agent commands to your shell. The [shipped configuration template](templates/config.yaml) contains all field guidance. Edit the three Project prompts under `my-project/prompts/` for implementation, Review, and documentation instructions. Run from the same Launch Directory; Runner looks only in its selected Project child directory.
@@ -154,28 +142,48 @@ Edit `my-project/config.yaml` using its comments, replace its placeholders, and 
 Make sure your AI agent cli can start from the configured checkout folder without interactive popup e.g. Trust folder, Trust hooks. 
 
 ```sh
-issue-runner-herdr run --project my-project --parent 42 # Deliver eligible children
-issue-runner-herdr run --project my-project --issue 43  # Deliver one Issue
-issue-runner-herdr run --project my-project --issue     # Use configured Issue List
-issue-runner-herdr run --project my-project --issue 43 --no-auto-merge # Retain PR/work
-issue-runner-herdr run --project my-project --document  # Create Maintenance Ticket
-issue-runner-herdr run --project my-project --document --no-auto-merge # Retain doc PR
+issue-runner-platform run --project my-project --parent 42 # Deliver eligible children
+issue-runner-platform run --project my-project --issue 43  # Deliver one Issue
+issue-runner-platform run --project my-project --issue     # Use configured Issue List
+issue-runner-platform run --project my-project --issue 43 --no-auto-merge # Retain PR/work
+issue-runner-platform run --project my-project --document  # Create Maintenance Ticket
+issue-runner-platform run --project my-project --document --no-auto-merge # Retain doc PR
 ```
 
 Auto-merge defaults on. `--no-auto-merge` applies to numbered Issues and standalone documentation; retained, unmerged work reports `incomplete`. Runner owns push, PR, integration, and tracker operations. Agents report local work through handoffs; a handoff alone does not establish delivery.
+
+### Connect a Supervisor through MCP
+
+Configure the Supervisor’s MCP client to start the platform executable with the `mcp` subcommand:
+
+```json
+{
+  "mcpServers": {
+    "issue-runner": {
+      "command": "issue-runner-platform",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+All compatible platform commands route `mcp` to the same Core server over stdio, without creating a Run Adapter. The server discovers live Runs and exposes `listRuns`, `getRunStatus`, `respondToPause`, and `endRun`. You can inspect progress, respond to Pauses, or end a Run through these tools.
 
 ### Recovery and checkpoints
 
 Runner saves progress to the Project's `recovery/` directory. After an interruption, rerun the same command to continue from the last checkpoint.
 
-A checkpoint is reused only when its format and Run scope still match:
+Runner gives each invocation a new Run ID. Matching version 2 checkpoints retain the original execution and resource ownership.
+
+Runner matches checkpoints by version and Run scope:
 
 - Project directory, repository, checkout, and effective target branch
 - Selected Issue or Parent/Batch identity, including the configured Issue list
 - Review settings for Issue and Parent Runs
-- Agent `agent` value and exact `resume` command for any conversation still in progress
 
-If any of these differ, Runner reports `unable to recover`. An affected Issue or documentation Run asks whether to restart from scratch; a failed Batch checkpoint ends the Run. Retained Worktrees and Handoffs are left on disk.
+A different checkpoint version or Run scope starts fresh without adopting old progress. Runner preserves the previous checkpoints, branches, Worktrees and Handoffs.
+
+For a matching checkpoint, Runner also requires the exact expanded `resume` command for conversations still in progress. Invalid or incompatible checkpoints in the current recovery namespace report `unable to recover`. Runner asks whether to restart the affected Issue or documentation occurrence; an invalid Batch checkpoint ends the Run.
 
 ## Known issues
 
@@ -189,26 +197,14 @@ CodeBuddy can select the same cached HTTP port in concurrently starting processe
 
 Codex can show an interactive update prompt at startup, interrupting Runner's automated input. Add `-c check_for_update_on_startup=false` to both Codex `start` and `resume` commands to disable this check. The [configuration template](templates/config.yaml) includes this setting.
 
-### Codex enhancement requires `--remote unix://`
-
-In Codex 0.167.0, CLI overrides such as `-c model_reasoning_effort="high"` and `-c check_for_update_on_startup=false` select an embedded app-server unless a remote endpoint is explicitly selected. This prevents [issue-runner-agent-codex](https://github.com/BuddyLabsCo/issue-runner-agent-codex) from monitoring the interactive session through the shared app-server.
-
-When using this enhancement with these overrides, add `--remote unix://` to both Codex `start` and `resume` commands. The enhancement needs the same shared app-server as the interactive session for readiness checks and automatic recovery. The template includes both the remote endpoint and the update-check override in both commands.
-
 ## Troubleshooting
 ### Operator Pause
 
-Runner pauses when an operation needs a decision, such as exhausted API/Git retries, resource creation failure, uncertain command delivery, or rejected enhancement readiness. Inspect the reported target and any partial effects before pressing Enter to retry or continue. `q` or EOF cancels; Issue-scoped pauses also allow `s` to skip and retain that Issue's resources. Audit recovery retries logging only. Continuing an uncertain command does not replay it.
-
-### Enhancement Pause
-
-An enhancement can request confirmation after pausing its own automation. Runner displays `[Enhancement Pause]` with the originating Issue, stage, and message. Resolve the reported blocker, then press Enter to notify that enhancement once. Other input, including `s` and `q`, leaves it waiting; EOF ends the confirmation without notifying the enhancement or cancelling the Run. Process cancellation signals still apply.
-
-Other Issues and handoff observation continue. Enhancement Pause and Operator Pause share FIFO input; Operator Pause retains its workflow intervention while queued. If the displayed confirmation’s Assignment ends, Runner appends `[Enhancement Pause ended]` and invalidates its input without resuming it. New Runs restore task progress without restoring confirmations. See the [enhancement integration contract](docs/terminal-contract.md#enhancement-pause).
+Runner pauses when an operation needs a decision, such as exhausted API/Git retries, resource creation failure, uncertain command delivery, or failed Session startup. Inspect the reported target and any partial effects before responding. Press Enter for an unambiguous retry or restart, `c` for continue, or `s` to skip and retain an Issue only when the prompt allows it. `q` or EOF cancels the Run. Audit recovery retries logging only. Continuing an uncertain command does not replay it.
 
 ### Folder or hook trust blocks startup
 
-Without an enhancement e.g. issue-runner-agent-codex, Runner waits the base startup delay and sends an identity-only Session Probe. Folder trust, hook trust, or native permissions will block the Agent session.
+The Adapter must open a Session ready to accept input. Resolve folder trust, hook trust, and native permissions in your Agent CLI before starting a Run.
 
 ### Continue a stopped conversation
 
@@ -245,6 +241,12 @@ npm run verify           # Static checks and full suite
 
 `npm pack` builds through `prepack`. To check an existing candidate without repacking, set `RELEASE_TARBALL` to its absolute path and run `npm run release:accept`.
 
-Core exports `runCli` and `CliOptions` from `issue-runner-core/cli`, and Terminal/Enhancement contracts from `issue-runner-core/terminal`. It has no executable, package-root entry, or public testing entry. Terminal packages depend on Core at runtime; enhancements can use a type-only development dependency.
+Core exposes exactly three public entries:
 
-Read the [public integration contract](docs/terminal-contract.md) for plugin behavior, [code architecture](https://github.com/BuddyLabsCo/issue-runner-core/blob/main/docs/code-architecture.md) for ownership and test placement, and [glossary](https://github.com/BuddyLabsCo/issue-runner-core/blob/main/GLOSSARY.md) for terminology. Package tests verify installed resources and public consumers without native Herdr or model calls. They do not replace real npm acceptance evidence. Documentation changes do not authorize a new publication; release decisions remain with the maintainer.
+- `issue-runner-core/cli`: `runCli` and `CliOptions`
+- `issue-runner-core/adapter`: versioned Platform Adapter interfaces and shared types
+- `issue-runner-core/mcp`: `runMcp`, the shared MCP server
+
+Platform packages depend on Core at runtime and own their executables. Core has no executable, package-root entry, or public testing entry.
+
+Read the [public integration contract](docs/terminal-contract.md) for platform integration, [code architecture](https://github.com/BuddyLabsCo/issue-runner-core/blob/main/docs/code-architecture.md) for ownership and test placement, and [glossary](https://github.com/BuddyLabsCo/issue-runner-core/blob/main/GLOSSARY.md) for terminology. Core verification runs in CI: `npm run check` on Linux and `npm test` on Linux and Windows. Tests use scripted Adapters, simulated GitHub, real local Git repositories, and isolated installed-package consumers, including the platform CLI and MCP. Native platform and Agent acceptance testing belongs to the platform packages. This verification does not publish to npm.

@@ -6,9 +6,17 @@ import { initializeProject, loadProject } from "./config.ts";
 import { AuditLog } from "./audit.ts";
 import { GitHubTracker } from "./adapters/github-tracker.ts";
 import { GitHubCodeHost } from "./adapters/github-code-host.ts";
+import { runMcp } from "./adapters/mcp.ts";
+import { registerLiveRun } from "./adapters/run-registry.ts";
+import { TerminalOperator } from "./adapters/terminal.ts";
 import { LocalGitWorkspace } from "./adapters/git-workspace.ts";
-import { discoverEnhancements } from "./adapters/enhancement-discovery.ts";
-import { loadTerminalPlugin } from "./adapters/terminal-plugin.ts";
+import {
+  adapterContractVersion,
+  type CoreNotification,
+  type PlatformAdapter,
+  type RunStatus,
+} from "./adapter.ts";
+import { cancellableOperation } from "./run/operations.ts";
 import type {
   Tracker,
   CodeHost,
@@ -17,14 +25,25 @@ import type {
   OperatorIO,
 } from "./run/contracts.ts";
 import type { CliOptions } from "./cli-entry.ts";
-import { runProject, type RunOptions, type RunSummary } from "./run/run.ts";
-import { renderRunReport } from "./run/report.ts";
-import { OperatorCancelled, supervisedAuditWrite } from "./run/operations.ts";
+import { runProject, liveRunIdentity, type RunSummary } from "./run/run.ts";
+import { RunProgress } from "./run/status.ts";
+import { TerminalConfirmations } from "./run/confirmations.ts";
+import { recordRunCompletion, renderRunReport } from "./run/report.ts";
+import {
+  OperatorCancelled,
+  sanitizePauseText,
+  serializeOperator,
+  supervisedAuditWrite,
+} from "./run/operations.ts";
+
+import {
+  initHelp,
+  parseRunArguments,
+  runHelp,
+  usage,
+} from "./cli-arguments.ts";
 
 export interface CliDependencies extends CliOptions {
-  enhancements?: Readonly<
-    Record<string, import("./terminal.ts").EnhancementModule>
-  >;
   launchDirectory: string;
   operator: OperatorIO;
   clock?: Clock;
@@ -32,6 +51,48 @@ export interface CliDependencies extends CliOptions {
   codeHost?: CodeHost;
   gitWorkspace?: GitWorkspace;
   signal?: AbortSignal;
+  waitForExit?(signal: AbortSignal): Promise<void>;
+  registerRun?: typeof registerLiveRun;
+  onPauseControl?(control: TerminalConfirmations): void;
+}
+
+export async function launchCli(
+  options: CliOptions,
+  workflow: Pick<
+    CliDependencies,
+    "tracker" | "codeHost" | "gitWorkspace" | "clock"
+  > = {},
+): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "mcp") {
+    if (argv.length !== 1) {
+      console.error(`Startup failed: usage: ${options.commandName} mcp`);
+      process.exitCode = 1;
+      return;
+    }
+    await runMcp();
+    return;
+  }
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once("SIGINT", cancel);
+  process.once("SIGTERM", cancel);
+  const operator = new TerminalOperator(controller.signal);
+  try {
+    const result = await executeCli(argv, {
+      ...options,
+      ...workflow,
+      launchDirectory: process.cwd(),
+      operator,
+      waitForExit: (signal) => operator.waitForExit(signal),
+      signal: controller.signal,
+      registerRun: registerLiveRun,
+    });
+    process.exitCode = result.exitCode;
+  } finally {
+    process.removeListener("SIGINT", cancel);
+    process.removeListener("SIGTERM", cancel);
+  }
 }
 
 export interface CliResult {
@@ -39,48 +100,6 @@ export interface CliResult {
   summary: RunSummary;
   logPath: string | null;
 }
-
-const usage = (
-  commandName: string,
-) => `usage: ${commandName} <command> [options]
-
-Commands:
-  init --project <project-key>  Create config.yaml and three Project prompts
-  run --project <project-key> (--parent <number> | --issue [<number>] | --document)
-
-Project configuration: <launch directory>/<project-key>/config.yaml
-Edit <project-key>/config.yaml and prompts/ before the first Run.
-Run ${commandName} run --help for scope constraints.`;
-
-const runHelp = (
-  commandName: string,
-) => `usage: ${commandName} run --project <project-key> (--parent <number> | --issue [<number>] | --document)
-
-Exactly one of --parent, --issue, or --document is required.
---issue without a number uses the configured issueList.
---no-auto-merge applies only to --issue <number> or --document, and accepts no value.
---issue runs selected Issues through verified implementation, independent Review,
-and required fixes in their original native conversations.
-Runner owns publication and integration after verification.
---no-auto-merge retains CI-ready unmerged work and exits nonzero.
-
-Example: ${commandName} run --project my-project --parent 42`;
-
-const initHelp = (
-  commandName: string,
-) => `usage: ${commandName} init --project <project-key>
-
-Creates <launch directory>/<project-key>/config.yaml and:
-  prompts/implement.md
-  prompts/review.md
-  prompts/documentation.md
-
-Project keys name one child using letters, digits, dot, underscore, or hyphen.
-Existing destinations are refused. No credentials or plugin are needed.
-Replace repository, checkout, targetBranch, and every
-Agent start/resume command. Edit the three repository-specific prompts.
-Configure the Git identity and access plus gh authentication as a normal user for Runner and Agents.
-Then run ${commandName} run --project <project-key> --parent <number>.`;
 
 function result(
   exitCode: number,
@@ -97,62 +116,6 @@ function result(
       ...(failure ? { failure } : {}),
     },
     logPath: null,
-  };
-}
-
-function parseArguments(argv: string[], commandName: string): RunOptions {
-  const cli = cac(commandName);
-  cli
-    .command("run")
-    .option("--project <project>", "Project key")
-    .option("--parent <ticket>", "Parent Ticket number")
-    .option("--issue [ticket]", "Standalone Issue number")
-    .option("--document", "Documentation Maintenance")
-    .option("--auto-merge", "Merge after CI readiness")
-    .option("--no-auto-merge", "Retain CI-ready work")
-    .action(() => undefined);
-  cli.parse(["node", commandName, ...argv]);
-  const options = cli.options as Record<string, unknown>;
-  if (cli.args.length || typeof options.project !== "string")
-    throw new Error(
-      `usage: ${commandName} run --project <project-key> (--parent <number> | --issue [<number>] | --document)`,
-    );
-  const selectors = [
-    options.parent !== undefined,
-    options.issue !== undefined,
-    options.document === true,
-  ];
-  if (selectors.filter(Boolean).length !== 1)
-    throw new Error(runHelp(commandName));
-  if (argv.includes("--auto-merge") && argv.includes("--no-auto-merge"))
-    throw new Error("auto-merge flags are mutually exclusive");
-  if (typeof options.autoMerge !== "boolean")
-    throw new Error("auto-merge flags do not accept a value");
-  const ticket = (value: unknown): number | undefined => {
-    if (value === undefined || value === true) return undefined;
-    const number = Number(value);
-    if (!Number.isSafeInteger(number) || number <= 0)
-      throw new Error("a positive Parent Ticket or issue number is required");
-    return number;
-  };
-  const parentTicket = ticket(options.parent);
-  const issueTicket = ticket(options.issue);
-  if (selectors[0] && parentTicket === undefined)
-    throw new Error("a Parent Ticket number is required");
-  if (
-    (argv.includes("--auto-merge") || argv.includes("--no-auto-merge")) &&
-    issueTicket === undefined &&
-    !selectors[2]
-  )
-    throw new Error(
-      "auto-merge flags require a value-bearing --issue or --document",
-    );
-  return {
-    project: options.project,
-    selector: selectors[0] ? "parent" : selectors[1] ? "issue" : "document",
-    ...(parentTicket === undefined ? {} : { parentTicket }),
-    ...(issueTicket === undefined ? {} : { issueTicket }),
-    autoMerge: options.autoMerge,
   };
 }
 
@@ -224,9 +187,63 @@ export async function executeRun(
   let parentTicket = 0;
   let targetBranch = "unresolved";
   let summary: RunSummary | undefined;
+  let runId: string | undefined;
+  let adapter: PlatformAdapter | undefined;
+  let confirmations: TerminalConfirmations | undefined;
+  let unregister: (() => Promise<void>) | undefined;
+  let finished = false;
+  let completeSnapshot: ((summary: RunSummary) => void) | undefined;
+  let disposed = false;
+  let abnormal = false;
+  let notificationAudit: AuditLog | undefined;
+  const notify = async (notification: CoreNotification): Promise<void> => {
+    try {
+      if (typeof adapter?.onCoreNotification === "function")
+        await adapter.onCoreNotification(notification);
+    } catch (error) {
+      const message = sanitizePauseText(error);
+      // Notification delivery and its diagnostics must not interrupt the workflow.
+      try {
+        dependencies.operator.write(`Core notification failed: ${message}`);
+      } catch {
+        /* Terminal may already be unavailable. */
+      }
+      try {
+        if (logPath)
+          await notificationAudit?.append({
+            timestamp: (dependencies.clock?.now() ?? new Date()).toISOString(),
+            runId: notification.runId,
+            project,
+            parentTicket,
+            phase: "notification",
+            operation: "onCoreNotification",
+            target:
+              notification.type === "process"
+                ? notification.event
+                : notification.type,
+            attempt: 1,
+            result: "failed",
+            error: message,
+          });
+      } catch {
+        /* Never retry notification logging. */
+      }
+    }
+  };
+  const dispose = async () => {
+    if (disposed || typeof adapter?.dispose !== "function") return;
+    disposed = true;
+    try {
+      await adapter.dispose();
+    } catch (error) {
+      dependencies.operator.write(
+        `Platform Adapter disposal failed: ${String(error)}`,
+      );
+    }
+  };
   try {
     dependencies.signal?.throwIfAborted();
-    const options = parseArguments(argv, dependencies.commandName);
+    const options = parseRunArguments(argv, dependencies.commandName);
     project = options.project;
     parentTicket = options.parentTicket ?? options.issueTicket ?? 0;
     const loaded = await loadProject(dependencies.launchDirectory, project, {
@@ -241,18 +258,50 @@ export async function executeRun(
     )
       throw new Error("issueList must not be empty for value-less --issue");
     targetBranch = loaded.config.targetBranch ?? "unresolved";
-    const enhancements =
-      dependencies.enhancements ??
-      (await discoverEnhancements(
-        dependencies,
-        Object.values(loaded.config.agents).map((profile) => profile.agent),
-        (message) => dependencies.operator.write(message),
-      ));
-    const terminalPlugin = await loadTerminalPlugin(
-      dependencies.commandName,
-      dependencies.terminal,
-      loaded.config.terminalPlugins,
-    );
+    const module = dependencies.adapter;
+    if (module?.contractVersion !== adapterContractVersion)
+      throw new Error("Platform Adapter requires contractVersion 1");
+    if (typeof module.createPlatformAdapter !== "function")
+      throw new Error(
+        "Platform Adapter requires createPlatformAdapter(config) factory",
+      );
+    const initializing = Promise.resolve().then(async () => {
+      dependencies.signal?.throwIfAborted();
+      adapter = await module.createPlatformAdapter(
+        loaded.config.platformAdapter,
+      );
+      if (finished) await dispose();
+      return adapter;
+    });
+    void initializing.catch((error: unknown) => {
+      if (finished)
+        dependencies.operator.write(
+          `Late Platform Adapter initialization failed: ${String(error)}`,
+        );
+    });
+    const instance = dependencies.signal
+      ? await cancellableOperation(() => initializing, dependencies.signal)
+      : await initializing;
+    if (
+      !instance ||
+      typeof instance !== "object" ||
+      [
+        "startSession",
+        "resumeSession",
+        "sendMessage",
+        "closeSession",
+        "dispose",
+      ].some((method) => typeof Reflect.get(instance, method) !== "function") ||
+      ["subscribeSessionEvents", "onCoreNotification"].some(
+        (method) =>
+          Reflect.has(instance, method) &&
+          typeof Reflect.get(instance, method) !== "function",
+      )
+    )
+      throw new Error(
+        "Invalid Platform Adapter: required and provided optional methods must be callable",
+      );
+    const liveRunId = (runId = randomUUID());
     dependencies.signal?.throwIfAborted();
     const clock = dependencies.clock ?? {
       now: () => new Date(),
@@ -260,18 +309,62 @@ export async function executeRun(
         delay(ms, undefined, signal ? { signal } : {}),
     };
     const timestamp = clock.now().toISOString();
-    const runId = randomUUID();
     const audit = new AuditLog(
       loaded.directory,
       timestamp,
       parentTicket,
-      runId,
+      liveRunId,
     );
-    await supervisedAuditWrite(
-      () => audit.create(),
+    notificationAudit = audit;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([
+      controller.signal,
+      ...(dependencies.signal ? [dependencies.signal] : []),
+    ]);
+    confirmations = new TerminalConfirmations(
       dependencies.operator,
-      dependencies.signal,
+      signal,
+      liveRunId,
+      () => controller.abort(new OperatorCancelled("operator cancelled")),
+      (pause) => {
+        void notify({ type: "pause", runId: liveRunId, pause });
+      },
     );
+    const operator = serializeOperator(
+      dependencies.operator,
+      controller,
+      signal,
+      confirmations,
+      { clock, logPath: audit.path },
+    );
+    const identity = liveRunIdentity(
+      options,
+      loaded.config.repository,
+      liveRunId,
+      timestamp,
+    );
+    const progress = new RunProgress();
+    if (options.selector === "issue")
+      for (const number of options.issueTicket === undefined
+        ? loaded.config.issueList
+        : [options.issueTicket])
+        progress.discover(number);
+    if (loaded.config.targetBranch)
+      identity.targetBranch = loaded.config.targetBranch;
+    const control = confirmations;
+    let finalSnapshot: RunStatus | undefined;
+    completeSnapshot = (summary) => {
+      finalSnapshot = progress.snapshot(identity, control, logPath, {
+        summary,
+        finishedAt: clock.now().toISOString(),
+      });
+    };
+    unregister = await dependencies.registerRun?.(
+      () => finalSnapshot ?? progress.snapshot(identity, control, logPath),
+      control,
+    );
+    dependencies.onPauseControl?.(confirmations);
+    await supervisedAuditWrite(() => audit.create(), operator, signal);
     logPath = audit.path;
     const runSummary = await runProject(
       options,
@@ -280,62 +373,129 @@ export async function executeRun(
       dependencies.codeHost ?? new GitHubCodeHost(),
       {
         audit,
-        runId,
+        progress,
+        batchCompleted: (completedIssues, message) => {
+          void notify({
+            type: "process",
+            runId: liveRunId,
+            event: "batch_completed",
+            completedIssues: [...completedIssues],
+            message,
+          });
+        },
+        runId: liveRunId,
         runArguments: [...argv],
+        onTargetBranch: (branch) => {
+          identity.targetBranch = branch;
+          targetBranch = branch;
+        },
         clock,
-        operator: dependencies.operator,
+        operator,
+        controller,
+        confirmations,
         git: dependencies.gitWorkspace ?? new LocalGitWorkspace(),
-        terminal: terminalPlugin,
-        enhancements,
-        ...(dependencies.signal === undefined
-          ? {}
-          : { signal: dependencies.signal }),
+        adapter: instance,
+        signal,
       },
     );
     summary = runSummary;
     targetBranch = runSummary.targetBranch;
-    if (!dependencies.signal?.aborted)
-      await supervisedAuditWrite(
-        () =>
-          audit.append({
-            timestamp: clock.now().toISOString(),
-            runId,
-            project,
-            parentTicket: runSummary.parentTicket,
-            phase: "complete",
-            operation: "run",
-            target: runSummary.targetBranch,
-            attempt: 1,
-            result: runSummary.outcome,
-            error: null,
-          }),
-        dependencies.operator,
-        dependencies.signal,
-      );
+    await recordRunCompletion(runSummary, {
+      audit,
+      clock,
+      control,
+      operator,
+      signal,
+      externalSignal: dependencies.signal,
+    });
     dependencies.operator.write(renderRunReport(runSummary));
+    if (runSummary.outcome !== "cancelled" && !dependencies.signal?.aborted)
+      completeSnapshot(runSummary);
     return {
       exitCode: ["succeeded", "no_work"].includes(runSummary.outcome) ? 0 : 1,
       summary: runSummary,
       logPath: audit.path,
     };
   } catch (error) {
+    abnormal = true;
     const reason = error instanceof Error ? error.message : String(error);
     const cancelled =
       error instanceof OperatorCancelled ||
       dependencies.signal?.aborted === true;
     const failed: RunSummary = {
       ...summary,
+      ...(runId ? { runId } : {}),
       outcome: cancelled ? "cancelled" : "failed",
       project,
       parentTicket,
       targetBranch,
       failure: reason,
     };
+    summary = failed;
+    try {
+      confirmations?.finish(cancelled);
+      if (!cancelled) completeSnapshot?.(failed);
+    } catch {
+      /* Abnormal exit may prevent a final snapshot. */
+    }
     dependencies.operator.write(
       logPath
         ? renderRunReport(failed)
-        : `Startup ${cancelled ? "cancelled" : "failed"} (${dependencies.commandName}): ${reason.replace(/\s+/gu, " ").trim()}`,
+        : `Startup ${cancelled ? "cancelled" : "failed"} (${dependencies.commandName}): ${sanitizePauseText(reason).replace(/\s+/gu, " ").trim()}`,
     );
     return { exitCode: 1, summary: failed, logPath };
+  } finally {
+    finished = true;
+    try {
+      if (
+        summary &&
+        summary.outcome !== "cancelled" &&
+        !dependencies.signal?.aborted
+      ) {
+        if (runId) {
+          const notification: CoreNotification =
+            summary.outcome === "failed"
+              ? {
+                  type: "error",
+                  runId,
+                  error: {
+                    code: "RUN_FAILED",
+                    message: sanitizePauseText(
+                      summary.failure ?? "Unknown failure",
+                    ),
+                  },
+                  ...(logPath ? { logPath } : {}),
+                }
+              : {
+                  type: "process",
+                  runId,
+                  event: "run_completed",
+                  message: "Run completed",
+                };
+          const delivery = notify(notification);
+          if (abnormal) {
+            // Only abnormal exit waits for its own error notification, briefly.
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                delivery,
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, 1000);
+                }),
+              ]);
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+        }
+        if (unregister && !abnormal)
+          await dependencies.waitForExit?.(confirmations!.exitSignal);
+      }
+    } finally {
+      await dispose();
+      await unregister?.().catch(() =>
+        dependencies.operator.write("Live Run registry cleanup failed"),
+      );
+    }
   }
 }

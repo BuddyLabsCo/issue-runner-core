@@ -1,4 +1,3 @@
-import { terminalSettings } from "./config-terminal.ts";
 import { readFile, copyFile, mkdir } from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -11,13 +10,12 @@ const documentationConfigurationError =
 const reviewConfigurationError =
   "Review is enabled; supply agents.review and prompts/review.md";
 
-export interface AgentConfig {
-  agent: string;
-  start: string;
-  resume: string;
-  submitKey?: string;
-  options?: Record<string, unknown>;
-}
+import type {
+  AgentConfig,
+  AgentProfiles,
+  PlatformAdapterConfig,
+} from "./adapter.ts";
+export type { AgentConfig } from "./adapter.ts";
 
 export interface ProjectConfig {
   repository: string;
@@ -26,10 +24,7 @@ export interface ProjectConfig {
   issueLabel: string;
   maxBatchSize: number;
   targetBranch?: string;
-  terminalPlugins: Record<string, unknown> & {
-    agentStartDelay: number;
-    enhancements: Record<string, unknown>;
-  };
+  platformAdapter: PlatformAdapterConfig;
   tracker: {
     reservationLabel: string;
   };
@@ -39,17 +34,13 @@ export interface ProjectConfig {
     maxReviewRounds?: number;
     docMaintainTriggerLabel: string;
   };
-  agents: {
-    implement: AgentConfig;
-    review?: AgentConfig;
-    ciRepair: AgentConfig;
-    conflictRepair: AgentConfig;
-    documentation?: AgentConfig;
-  };
+  agents: AgentProfiles;
   timeouts: {
     requiredChecksMinutes: number;
     mergeQueueMinutes: number;
   };
+  agentRecoveryLimit: number;
+  handoffCorrectionLimit: number;
   operationRetry: number;
   operationRetryDelay: number[];
   maintenanceTicket: { title: string; body: string; label: string };
@@ -127,30 +118,13 @@ function switchValue(
 
 function agent(value: unknown, name: string): AgentConfig {
   const input = record(value, name);
-  const agent = text(input.agent, `${name}.agent`);
   const start = text(input.start, `${name}.start`);
   const resume = text(input.resume, `${name}.resume`);
   if (!resume.includes("{sessionref}"))
     throw new Error(
       `${name}.resume must contain the exact {sessionref} placeholder`,
     );
-  const submitKey =
-    input.submitKey === undefined
-      ? undefined
-      : text(input.submitKey, `${name}.submitKey`);
-  const options =
-    input.options === undefined
-      ? undefined
-      : record(input.options, `${name}.options`);
-  if (options && "submitKey" in options)
-    throw new Error(`${name}.submitKey belongs outside options`);
-  return {
-    agent,
-    start,
-    resume,
-    ...(submitKey === undefined ? {} : { submitKey }),
-    ...(options === undefined ? {} : { options }),
-  };
+  return { start, resume };
 }
 
 function parseConfig(
@@ -158,9 +132,10 @@ function parseConfig(
   options: { requireDocumentationMaintenance?: boolean } = {},
 ): ProjectConfig {
   const input = record(value, "config");
-  const { terminalPlugins = {}, issueLabel = "" } = input;
-  if (Object.getPrototypeOf(terminalPlugins ?? {}) !== Object.prototype)
-    throw new Error("terminalPlugins must be an object mapping");
+  const { platformAdapter = {}, issueLabel = "" } = input;
+  const adapterSettings = record(platformAdapter, "platformAdapter");
+  if (Object.getPrototypeOf(adapterSettings) !== Object.prototype)
+    throw new Error("platformAdapter must be an object mapping");
   const tracker = record(input.tracker, "tracker");
   const codeHost = record(input.codeHost, "codeHost");
   const agents = record(input.agents, "agents");
@@ -235,9 +210,7 @@ function parseConfig(
     issueList: configuredIssueList,
     issueLabel: issueLabel.trim(),
     maxBatchSize,
-    terminalPlugins: terminalSettings(
-      record(terminalPlugins, "terminalPlugins"),
-    ),
+    platformAdapter: adapterSettings,
     ...(input.targetBranch === undefined
       ? {}
       : { targetBranch: text(input.targetBranch, "targetBranch") }),
@@ -272,6 +245,16 @@ function parseConfig(
         "timeouts.mergeQueueMinutes",
       ),
     },
+    agentRecoveryLimit: nonNegativeInteger(
+      input.agentRecoveryLimit === undefined ? 3 : input.agentRecoveryLimit,
+      "agentRecoveryLimit",
+    ),
+    handoffCorrectionLimit: nonNegativeInteger(
+      input.handoffCorrectionLimit === undefined
+        ? 3
+        : input.handoffCorrectionLimit,
+      "handoffCorrectionLimit",
+    ),
     ...retryPolicy,
     maintenanceTicket: {
       title: documentationRequired

@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
 import path from "node:path";
+import { mkdir, readdir, rmdir } from "node:fs/promises";
 import test from "node:test";
 import { executeCli } from "../../src/cli.ts";
 import {
@@ -146,3 +147,88 @@ for (const change of ["arguments", "command name", "command rename"]) {
     );
   });
 }
+
+await test("maintenance remains in cleanup with its execution context during a cleanup Pause", async (t) => {
+  const fixture = await documentationRun(t);
+  let readStatus!: () => import("../../src/adapter.ts").RunStatus;
+  Object.assign(fixture.dependencies, {
+    async registerRun(read: typeof readStatus) {
+      readStatus = read;
+      return () => Promise.resolve();
+    },
+  });
+  const cleanup = fixture.dependencies.gitWorkspace.cleanupWorktree.bind(
+    fixture.dependencies.gitWorkspace,
+  );
+  let attempts = 0;
+  fixture.dependencies.gitWorkspace.cleanupWorktree = async (input) => {
+    if (++attempts <= 2) throw new Error("scripted cleanup unavailable");
+    await cleanup(input);
+  };
+  let paused = false;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /scripted cleanup unavailable/u);
+    const status = readStatus();
+    const maintenance = status.issues.find(
+      ({ kind }) => kind === "maintenance",
+    )!;
+    assert.equal(maintenance.phase, "cleanup");
+    assert.equal(maintenance.outcome, undefined);
+    assert.ok(maintenance.issue.executionId);
+    assert.ok(maintenance.issue.worktree);
+    assert.equal(status.pauses[0]?.scope.kind, "issue");
+    paused = true;
+    return "";
+  };
+  const result = await fixture.run();
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.ok(paused);
+  assert.equal(readStatus().issues[0]?.phase, "completed");
+});
+
+await test("new maintenance Ticket is queryable during its creation checkpoint Pause", async (t) => {
+  const fixture = await documentationRun(t);
+  let readStatus!: () => import("../../src/adapter.ts").RunStatus;
+  Object.assign(fixture.dependencies, {
+    async registerRun(read: typeof readStatus) {
+      readStatus = read;
+      return () => Promise.resolve();
+    },
+  });
+  const create = fixture.dependencies.tracker.createMaintenanceTicket.bind(
+    fixture.dependencies.tracker,
+  );
+  let blocked!: string;
+  fixture.dependencies.tracker.createMaintenanceTicket = async (...args) => {
+    const ticket = await create(...args);
+    const recovery = path.join(fixture.directory, "recovery");
+    blocked = path.join(
+      recovery,
+      (await readdir(recovery)).find((file) =>
+        file.endsWith("-document.json"),
+      )! + ".tmp",
+    );
+    await mkdir(blocked);
+    return ticket;
+  };
+  let observed = false;
+  fixture.dependencies.operator.pause = async (message) => {
+    assert.match(message, /save_maintenance_checkpoint|EISDIR/u);
+    const status = readStatus();
+    assert.deepEqual(status.issues[0], {
+      issue: { issueNumber: 50 },
+      kind: "maintenance",
+      phase: "pending",
+    });
+    assert.deepEqual(status.pauses[0]?.scope, {
+      kind: "issue",
+      issue: { issueNumber: 50 },
+    });
+    observed = true;
+    await rmdir(blocked);
+    return "";
+  };
+  assert.equal((await fixture.run()).summary.outcome, "succeeded");
+  assert.ok(observed);
+  assert.equal(fixture.maintenance.creates, 1);
+});

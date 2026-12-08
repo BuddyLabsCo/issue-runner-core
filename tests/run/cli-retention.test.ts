@@ -1,3 +1,4 @@
+import { sessionClosures } from "../support/scripted-adapter.ts";
 import assert from "node:assert/strict";
 import { access, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
@@ -135,13 +136,14 @@ await test(
 
 await test("a failed execution retains its resources in structured results without deleting diagnostic files", async (t) => {
   const fixture = await implementationRun(t);
+  const closeSession = sessionClosures(fixture.dependencies.adapter);
   fixture.state.onTask = async (file) => {
     await writeFile(`${file}.tmp`, "unfinished result");
-    throw new Error("terminal transport failed");
+    closeSession(fixture.state.submissions.at(-1)!.tab);
   };
   const result = await fixture.run();
   assert.equal(result.summary.outcome, "failed");
-  assert.match(result.summary.failure!, /terminal transport failed/u);
+  assert.match(result.summary.failure!, /Agent Session unexpectedly closed/u);
   const saved = await fixture.snapshot();
   const report = result.summary
     .retainedEvidence!.flatMap((entry) => [

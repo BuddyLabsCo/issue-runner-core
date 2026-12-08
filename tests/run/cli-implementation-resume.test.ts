@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
-import { terminalModule } from "../support/cli-dependencies.ts";
+import { adapterModule } from "../support/cli-dependencies.ts";
 import assert from "node:assert/strict";
-import { access, appendFile, rm } from "node:fs/promises";
+import { access, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { executeCli } from "../../src/cli.ts";
@@ -35,7 +35,7 @@ await test("missing original Worktree offers only restart or exit before creatin
   const result = await executeCli(implementationCommand, {
     ...fixture.dependencies,
     signal: new AbortController().signal,
-    terminal: terminalModule({
+    adapter: adapterModule({
       ...fixture.dependencies.terminalPlugin,
       async createTab() {
         assert.fail("missing original context must not open a Runner Tab");
@@ -72,10 +72,6 @@ await test("a command version upgrade resumes only the saved role with unchanged
       },
     },
   });
-  await appendFile(
-    path.join(fixture.directory, "config.yaml"),
-    "\nterminalPlugins: { fake: { enhancement: not-installed } }\n",
-  );
   fixture.state.onTask = async () => {
     /* Leave the invocation unfinished. */
   };
@@ -99,10 +95,9 @@ await test("a command version upgrade resumes only the saved role with unchanged
   const result = await executeCli(implementationCommand, {
     ...fixture.dependencies,
     commandVersion: "3.0.0",
-    terminalPackageRoot: "/different/installation",
-    terminalCliEntry: "/different/installation/cli.mjs",
+
     signal: controller.signal,
-    terminal: terminalModule({
+    adapter: adapterModule({
       ...fixture.dependencies.terminalPlugin,
       async createTab(options) {
         assert.equal(options.cwd, saved.worktree);
@@ -153,7 +148,7 @@ await test("a command version upgrade resumes only the saved role with unchanged
   const recovered = await fixture.snapshot();
   for (const key of [
     "input_hash",
-    "run_id",
+    "ownership_id",
     "execution_id",
     "invocation",
     "worktree",
@@ -233,7 +228,7 @@ await test("cancellation during recovered startup prevents the delayed continue"
     fixture.state.submissions.slice(before).map(({ text }) => text),
     [],
   );
-  assert.deepEqual(await fixture.snapshot(), saved);
+  assert.deepEqual(await fixture.snapshot(), { ...saved, launchPending: true });
   for (const env of fixture.state.agentEnvironments) assert.deepEqual(env, {});
 });
 
@@ -270,73 +265,3 @@ await test("invalid retained output resumes only for correction and keeps its im
   assert.equal(accepted.execution_id, saved.execution_id);
   assert.equal(fixture.state.taskCount, 1);
 });
-
-for (const mismatch of [false, true]) {
-  await test(`enhanced resume ${mismatch ? "rejects mismatched" : "preserves exact"} native identity`, async (t) => {
-    const fixture = await implementationRun(t);
-    const native = "  opaque/$&/$`/$'/native  ";
-    fixture.state.onProbe = async (assignment) =>
-      publish(String(assignment.path), { sessionid: native });
-    fixture.state.onTask = async () => fixture.controller.abort();
-    await fixture.run();
-    const saved = await fixture.snapshot();
-    let commands = 0;
-    let assignments = 0;
-    let recover!: import("../../src/terminal.ts").RequestRecovery;
-    let current = "";
-    fixture.dependencies.terminalPlugin.execute = async (_tab, command) => {
-      assert.equal(command, `any-cli --resume "${native}"`);
-      commands++;
-      throw new Error("possibly delivered");
-    };
-    fixture.dependencies.operator.pause = async (message) => {
-      if (message.includes("delivery is uncertain")) return "";
-      assert.equal(mismatch, true);
-      return "q";
-    };
-    fixture.dependencies.terminalPlugin.onInput = async (_tab, text) => {
-      assert.equal(text, "continue");
-      fixture.state.evidence.commits = committed().commits;
-      await publish(saved.invocation!.path, committed());
-    };
-    const dependencies = {
-      ...fixture.dependencies,
-      signal: new AbortController().signal,
-      enhancements: {
-        "custom-agent": {
-          contractVersion: 3 as const,
-          async createEnhancement(
-            _io: import("../../src/terminal.ts").TerminalIO,
-            callback: import("../../src/terminal.ts").RequestRecovery,
-          ) {
-            recover = callback;
-            return {
-              enhancementResume() {
-                return Promise.resolve();
-              },
-              async startMonitoring(ref?: string) {
-                assert.equal(ref, native);
-              },
-              async waitUntilReady() {
-                return mismatch ? "another-native" : native;
-              },
-              onAssignment(a: { id: string; expectedFile: string }) {
-                assignments++;
-                current = a.id;
-                assert.equal(a.expectedFile, saved.invocation!.path);
-              },
-              async stop() {
-                await recover(current);
-              },
-            };
-          },
-        },
-      },
-    };
-    const result = await executeCli(implementationCommand, dependencies);
-    assert.equal(commands, mismatch ? 1 : 2);
-    assert.equal(assignments, mismatch ? 0 : 1);
-    assert.equal((await fixture.snapshot()).roles.implement!.sessionid, native);
-    if (!mismatch) assert.match(result.summary.tickets![0]!.detail, /CI-ready/);
-  });
-}

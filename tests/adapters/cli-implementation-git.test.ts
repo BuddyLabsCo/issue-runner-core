@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
-import { terminalModule } from "../support/cli-dependencies.ts";
+import { adapterModule } from "../support/cli-dependencies.ts";
 import { promptAssignment } from "../support/prompt-assignment.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -10,7 +10,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { LocalGitWorkspace } from "../../src/adapters/git-workspace.ts";
 import { executeCli } from "../../src/cli.ts";
-import type { CreateTabOptions } from "../../src/terminal.ts";
+import type { CreateTabOptions } from "../support/cli-dependencies.ts";
 import { child, parentRun } from "../support/parent-run.ts";
 import {
   committed,
@@ -251,7 +251,7 @@ for (const scenario of [
         ...fixture.dependencies,
         signal: controller.signal,
         gitWorkspace: new LocalGitWorkspace(),
-        terminal: terminalModule({
+        adapter: adapterModule({
           ...fixture.dependencies.terminalPlugin,
           async createTab(options) {
             assert.equal(options.cwd, progress.worktree);
@@ -320,7 +320,7 @@ for (const scenario of [
         ...fixture.dependencies,
         signal: new AbortController().signal,
         gitWorkspace: new LocalGitWorkspace(),
-        terminal: terminalModule({
+        adapter: adapterModule({
           ...fixture.dependencies.terminalPlugin,
           async createTab() {
             assert.fail("a valid result produced while stopped needs no tab");
@@ -415,7 +415,7 @@ await test("a concurrent Batch uses a fresh fetched base and isolated real Git W
     {
       ...fixture.dependencies,
       gitWorkspace: new LocalGitWorkspace(),
-      terminal: terminalModule({
+      adapter: adapterModule({
         ...fixture.dependencies.terminalPlugin,
         async createTab(options) {
           const tab = {};

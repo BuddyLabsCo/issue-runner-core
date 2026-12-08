@@ -62,14 +62,14 @@ await test("a cancelled initial assignment is submitted in its original conversa
   const after = await implementationProgress(fixture.directory, 51);
   assert.equal(after.phase, "implementation_completed");
   assert.equal(after.execution_id, before.execution_id);
-  assert.equal(after.run_id, before.run_id);
+  assert.equal(after.ownership_id, before.ownership_id);
   assert.deepEqual(after.invocation, before.invocation);
   assert.deepEqual(after.roles, before.roles);
   assert.equal(after.pr_body, committed(51).pr_body);
   assert.equal(after.pendingPrompt, undefined);
 });
 
-await test("a cancelled correction retains its prompt, path and native context for restart", async (t) => {
+await test("a cancelled charged correction retains its intent and requires a restart decision", async (t) => {
   const ticket = child(51);
   const fixture = await parentRun(t, [ticket]);
   cancelAfterAssignment(fixture, 2);
@@ -100,27 +100,50 @@ await test("a cancelled correction retains its prompt, path and native context f
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const before = await implementationProgress(fixture.directory, 51);
   assert.equal(before.superseded.length, 1);
-  assert.match(before.pendingPrompt!, /^Correct the implementation handoff:/u);
+  assert.equal(before.pendingPrompt, undefined);
+  assert.equal(before.budget!.correction, 1);
+  assert.match(
+    before.uncertainSubmission!.text,
+    /^Correct the implementation handoff:/u,
+  );
+  assert.equal(
+    before.uncertainSubmission!.handoffPath,
+    before.invocation!.path,
+  );
   const resumedAt = submitted.length;
   fixture.dependencies.signal = new AbortController().signal;
+  let decisions = 0;
+  const pause = fixture.dependencies.operator.pause.bind(
+    fixture.dependencies.operator,
+  );
+  fixture.dependencies.operator.pause = async (message) => {
+    if (decisions) return pause(message);
+    assert.match(message, /delivery is uncertain/u);
+    assert.equal(submitted.length, resumedAt);
+    decisions++;
+    return "r";
+  };
   const result = await fixture.run();
+  assert.equal(decisions, 1);
   assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
   const resumed = submitted.slice(resumedAt);
   assert.equal(resumed[0], 'any-cli --resume "native-51"');
   assert.match(resumed[1]!, /^Correct the implementation handoff:/u);
   assert.equal(resumed.length, 2);
-  assert.equal(resumed[1], before.pendingPrompt);
-  assert.ok(resumed[1]!.includes(JSON.stringify(before.invocation!.path)));
+  assert.equal(resumed[1], before.uncertainSubmission!.text);
+  assert.ok(resumed[1].includes(JSON.stringify(before.invocation!.path)));
   assert.deepEqual(fixture.dispatched, [51]);
   const after = await implementationProgress(fixture.directory, 51);
   assert.equal(after.phase, "implementation_completed");
   assert.equal(after.execution_id, before.execution_id);
-  assert.equal(after.run_id, before.run_id);
+  assert.equal(after.ownership_id, before.ownership_id);
   assert.deepEqual(after.invocation, before.invocation);
   assert.deepEqual(after.roles, before.roles);
   assert.equal(after.pr_body, committed(51).pr_body);
   assert.deepEqual(after.superseded, before.superseded);
   assert.equal(after.pendingPrompt, undefined);
+  assert.equal(after.uncertainSubmission, undefined);
+  assert.equal(after.budget!.correction, 1);
 });
 
 await test("restart checks current eligibility before dispatching a retained unsent assignment", async (t) => {
@@ -195,29 +218,32 @@ await test("a transport attempt is not replayed as a known unsent assignment aft
       );
       throw new Error("transport acknowledgement lost");
     }
-    if (text === "continue") {
-      const current = await implementationProgress(fixture.directory, 51);
-      await publish(current.invocation!.path, {
-        outcome: "no_change",
-        pr_title: "docs: maintain documentation",
-        pr_body: "Maintain documentation.",
-        summary: "No changes needed.",
-        commits: [],
-        findings_file: null,
-      });
-      return;
-    }
+    assert.notEqual(
+      text,
+      "continue",
+      "uncertainty cannot be bypassed by automatic continuation",
+    );
     await submitText(tab, text);
   };
-  assert.equal((await fixture.run()).summary.outcome, "failed");
+  fixture.dependencies.operator.pause = async () => "q";
+  assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const before = await implementationProgress(fixture.directory, 51);
   assert.equal(before.pendingPrompt, undefined);
   const resumedAt = submitted.length;
+  fixture.dependencies.signal = new AbortController().signal;
+  fixture.dependencies.operator.pause = async () => {
+    await publish(before.invocation!.path, {
+      outcome: "no_change",
+      pr_title: "docs: maintain documentation",
+      pr_body: "Maintain documentation.",
+      summary: "No changes needed.",
+      commits: [],
+      findings_file: null,
+    });
+    return "c";
+  };
   assert.equal((await fixture.run()).summary.outcome, "succeeded");
-  assert.deepEqual(submitted.slice(resumedAt), [
-    'any-cli --resume "native-51"',
-    "continue",
-  ]);
+  assert.deepEqual(submitted.slice(resumedAt), []);
   assert.deepEqual(
     (await implementationProgress(fixture.directory, 51)).invocation,
     before.invocation,

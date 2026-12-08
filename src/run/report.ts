@@ -1,7 +1,16 @@
 import { existsSync } from "node:fs";
+import { executionCheckpointPath } from "../recovery.ts";
 import type { RunSetup, RunSummary } from "./run.ts";
 import type { runStandalone } from "./standalone.ts";
-import { OperatorCancelled, TicketSkipped } from "./operations.ts";
+import {
+  OperatorCancelled,
+  sanitizePauseText,
+  TicketSkipped,
+  supervisedAuditWrite,
+} from "./operations.ts";
+import type { AuditLog } from "../audit.ts";
+import type { TerminalConfirmations } from "./confirmations.ts";
+import type { Clock, OperatorIO } from "./contracts.ts";
 
 export interface TicketReport {
   ticket: number;
@@ -47,8 +56,17 @@ export async function reportTicket(
     retainedWorktrees: [],
   };
   input.context.reports?.push(report);
+  const executionFile = executionCheckpointPath(
+    input.loaded.directory,
+    input.context.inputHash,
+    input.number,
+    input.documentation,
+  );
+  input.context.progress?.executionPaths.set(input.number, executionFile);
+  let deferred = false;
   const capture = async (action: () => Promise<RunSummary>) => {
     let result: RunSummary | undefined;
+    deferred = false;
     try {
       result = await action();
       report.status =
@@ -64,11 +82,10 @@ export async function reportTicket(
       report.detail = error instanceof Error ? error.message : String(error);
       throw error;
     } finally {
-      const progress = [...(input.context.retained?.values() ?? [])].find(
-        (saved) =>
-          saved?.ticket === input.number &&
-          (saved.purpose === "documentation") === Boolean(input.documentation),
-      );
+      if (!deferred) input.context.progress?.settled.add(report);
+      if (input.documentation && result?.outcome === "succeeded")
+        input.context.progress?.maintenanceCleanup.add(input.number);
+      const progress = input.context.retained?.get(executionFile);
       const publication = progress?.publication;
       report.pullRequest = publication?.pullRequest?.number ?? null;
       report.pullRequestUrl = publication?.pullRequest?.url ?? null;
@@ -104,8 +121,10 @@ export async function reportTicket(
         ...input,
         ...(input.deferIntegration
           ? {
-              deferIntegration: (pullRequest, complete) =>
-                input.deferIntegration!(pullRequest, () => capture(complete)),
+              deferIntegration: (pullRequest, complete) => {
+                deferred = true;
+                input.deferIntegration!(pullRequest, () => capture(complete));
+              },
             }
           : {}),
       },
@@ -133,6 +152,9 @@ export function reportRetained(context: RunSetup, summary: RunSummary): void {
       snapshot,
       `${snapshot}.tmp`,
       ...resources.map((resource) => resource.worktree),
+      ...(progress?.manualProbe
+        ? [progress.manualProbe.path, `${progress.manualProbe.path}.tmp`]
+        : []),
       ...stages.flatMap((stage) =>
         [
           stage?.probe?.path,
@@ -194,7 +216,9 @@ function pullRequestCell(ticket: TicketReport): {
 function table(tickets: TicketReport[]): string[] {
   const rows = tickets.map((ticket) => {
     const pullRequest = pullRequestCell(ticket);
-    const detail = oneLine(ticket.pullRequestTitle ?? ticket.detail);
+    const detail = oneLine(
+      sanitizePauseText(ticket.pullRequestTitle ?? ticket.detail),
+    );
     return {
       cells: [
         String(ticket.ticket),
@@ -228,6 +252,58 @@ function table(tickets: TicketReport[]): string[] {
   ];
 }
 
+export async function recordRunCompletion(
+  summary: RunSummary,
+  {
+    audit,
+    clock,
+    control,
+    operator,
+    signal,
+    externalSignal,
+  }: {
+    audit: AuditLog;
+    clock: Pick<Clock, "now">;
+    control: TerminalConfirmations;
+    operator: OperatorIO;
+    signal: AbortSignal;
+    externalSignal: AbortSignal | undefined;
+  },
+): Promise<void> {
+  const writeFinal = () =>
+    audit.append({
+      timestamp: clock.now().toISOString(),
+      runId: control.runId,
+      project: summary.project,
+      parentTicket: summary.parentTicket,
+      phase: "complete",
+      operation: "run",
+      target: summary.targetBranch,
+      attempt: 1,
+      result: summary.outcome,
+      error: null,
+    });
+  const bestEffort = () =>
+    writeFinal().catch((error: unknown) =>
+      operator.write(`Final audit write failed: ${String(error)}`),
+    );
+  const writeAllowed = !externalSignal?.aborted;
+  if (!signal.aborted) await supervisedAuditWrite(writeFinal, operator, signal);
+  // Cancellation or a shared fault has invalidated all further Pauses.
+  else if (writeAllowed) await bestEffort();
+
+  if (
+    summary.outcome !== "cancelled" &&
+    (control.cancellationRequested || externalSignal?.aborted)
+  ) {
+    summary.outcome = "cancelled";
+    summary.failure = "operator cancelled";
+    // A successful append may already have recorded the earlier delivery outcome.
+    if (writeAllowed) await bestEffort();
+  }
+  control.finish(summary.outcome === "cancelled" || externalSignal?.aborted);
+}
+
 export function renderRunReport(summary: RunSummary): string {
   const tickets = summary.tickets ?? [];
   const lines =
@@ -236,7 +312,7 @@ export function renderRunReport(summary: RunSummary): string {
     lines.push(
       "",
       "Run failed:",
-      ...(summary.failure ?? "Unknown failure")
+      ...sanitizePauseText(summary.failure ?? "Unknown failure")
         .split("\n")
         .filter((line) => line.trim())
         .map((line) => `- ${line}`),

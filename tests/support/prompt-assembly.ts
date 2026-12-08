@@ -73,7 +73,7 @@ export async function testPromptAssembly(
   for (const { text } of submissions.slice(1, 3))
     assert.doesNotMatch(
       text,
-      /probe_id|run_id|execution_id|owner\/repo|Implement the Issue|Accepted scope/u,
+      /probe_id|run_id|ownership_id|execution_id|owner\/repo|Implement the Issue|Accepted scope/u,
     );
   const saved = await fixture.snapshot();
   assert.equal(
@@ -106,7 +106,7 @@ export async function testPromptAssembly(
   );
   assert.deepEqual(
     fixture.state.sleeps.filter((ms) => ms !== 30_000),
-    [10_000],
+    [],
   );
 }
 
@@ -149,6 +149,6 @@ export async function testPromptContinuation(
   );
   assert.deepEqual(
     fixture.state.sleeps.filter((ms) => ms !== 30_000),
-    [10_000, 10_000, 250],
+    [250],
   );
 }

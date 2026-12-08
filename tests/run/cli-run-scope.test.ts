@@ -38,7 +38,7 @@ await test("an explicit Issue resumes after YAML-only, timeout, prompt, and Agen
   const saved = await interrupt(fixture);
   assert.deepEqual(saved.roles.implement, {
     sessionid: "native/$&/$`/$'/session",
-    agent: validConfig.agents.implement.agent,
+
     resume: validConfig.agents.implement.resume.replaceAll(
       "{sessionref}",
       () => "native/$&/$`/$'/session",
@@ -326,7 +326,6 @@ await test("changing maxReviewRounds only changes scope while Review is enabled"
 });
 
 for (const [field, value] of [
-  ["agent", "another-agent"],
   ["resume", 'another-cli --resume "{sessionref}"'],
 ] as const) {
   await test(`a changed recorded ${field} value requires an explicit restart`, async (t) => {
@@ -359,8 +358,8 @@ for (const [field, value] of [
     await access(saved.invocation!.path);
     assert.deepEqual(fixture.state.cleanup, []);
     assert.equal(
-      await fixture.snapshot().then((item) => item.run_id),
-      saved.run_id,
+      await fixture.snapshot().then((item) => item.ownership_id),
+      saved.ownership_id,
     );
   });
 }
@@ -387,7 +386,6 @@ await test("a changed recorded repair Agent identity requires an explicit restar
   assert.equal((await fixture.run()).summary.outcome, "cancelled");
   const saved = await fixture.snapshot();
   const attempt = saved.publication!.ciRepair!.attempts.at(-1)!;
-  assert.equal(attempt.agent, validConfig.agents.ciRepair.agent);
   assert.equal(
     attempt.resume,
     validConfig.agents.ciRepair.resume.replaceAll(

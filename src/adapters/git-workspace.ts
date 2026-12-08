@@ -16,6 +16,8 @@ async function resolveWorktreePath(directory: string): Promise<string> {
 
 // Extracted from sandcastle-runner at 0adf499bf69217b56256ca2affb1c0dca0894110.
 export class LocalGitWorkspace implements GitWorkspace {
+  private worktreeAdds = Promise.resolve();
+
   async withAgentEnvironment<T>(
     _directory: string,
     action: (env: Readonly<Record<string, string>>) => Promise<T>,
@@ -68,17 +70,22 @@ export class LocalGitWorkspace implements GitWorkspace {
     branch: string;
     base: string;
   }): Promise<void> {
-    await mkdir(path.dirname(input.worktree), { recursive: true });
-    await this.command(input.checkout, [
-      "-c",
-      "core.longpaths=true",
-      "worktree",
-      "add",
-      "-b",
-      input.branch,
-      input.worktree,
-      input.base,
-    ]);
+    // Git may read another add's partially initialized Worktree metadata.
+    const next = this.worktreeAdds.then(async () => {
+      await mkdir(path.dirname(input.worktree), { recursive: true });
+      await this.command(input.checkout, [
+        "-c",
+        "core.longpaths=true",
+        "worktree",
+        "add",
+        "-b",
+        input.branch,
+        input.worktree,
+        input.base,
+      ]);
+    });
+    this.worktreeAdds = next.catch(() => undefined);
+    await next;
   }
 
   async push(worktree: string, branch: string, headSha: string): Promise<void> {
