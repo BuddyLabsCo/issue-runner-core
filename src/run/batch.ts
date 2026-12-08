@@ -30,6 +30,7 @@ export async function runBatch(
   const trigger = loaded.config.workflow.docMaintainTriggerLabel;
   selection ??= await selectIssueBatch({
     ...input,
+    project: summary.project,
     targetBranch: summary.targetBranch,
     ...(options.issueTicket !== undefined
       ? {
@@ -43,7 +44,7 @@ export async function runBatch(
       selection.documentation,
       selection.ownershipId,
     );
-    if (result.outcome === "succeeded") await selection.complete();
+    if (result.outcome === "succeeded") await selection.complete(true);
     return result;
   }
   let needsDocumentation = false;
@@ -126,11 +127,14 @@ export async function runBatch(
       );
       if (maintenance.outcome !== "succeeded") return summary;
     }
-    if (selection.batch.length > 0) await selection.complete();
+    if (selection.batch.length > 0)
+      await selection.complete(delivered.length > 0);
   } catch (error) {
     await Promise.allSettled(attempts);
     throw error;
   }
+  if (selection.batch.length > 0 && options.issueTicket === undefined)
+    return { ...summary, outcome: "succeeded" };
   return {
     ...summary,
     outcome:
@@ -139,13 +143,11 @@ export async function runBatch(
         delivered.length === 0 &&
         tickets.every((ticket) => ticket.state === "closed"))
         ? "no_work"
-        : (options.selector === "parent" && selection.batch.length > 0) ||
-            (options.selector === "issue" &&
-              tickets.every(
-                (ticket) =>
-                  ticket.state === "closed" ||
-                  delivered.includes(ticket.number),
-              ))
+        : options.selector === "issue" &&
+            tickets.every(
+              (ticket) =>
+                ticket.state === "closed" || delivered.includes(ticket.number),
+            )
           ? "succeeded"
           : "incomplete",
   };

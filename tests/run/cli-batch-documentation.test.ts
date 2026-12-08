@@ -418,44 +418,62 @@ for (const issueList of [[51], [51, 52, 53, 54]]) {
   });
 }
 
-await test("unsuccessful documentation blocks later Batch discovery and parent closure, retaining its artifacts", async (t) => {
-  const fixture = await batchDocumentationRun(
-    t,
-    [child(51, { labels: ["ready-for-agent", "Docs"] }), child(52)],
-    {
-      ...batchDocumentationConfig,
-      maxBatchSize: 1,
-    },
-  );
-  const close = fixture.dependencies.tracker.closeTicket.bind(
-    fixture.dependencies.tracker,
-  );
-  fixture.dependencies.tracker.closeTicket = async (repository, number) => {
-    await close(repository, number);
-    if (number === 100) fixture.maintenance[0]!.stateReason = "not_planned";
-  };
-  const list = fixture.dependencies.tracker.listChildrenPage.bind(
-    fixture.dependencies.tracker,
-  );
-  fixture.dependencies.tracker.listChildrenPage = async (...args) => {
-    assert.equal(
-      fixture.maintenance.length,
-      0,
-      "no discovery after maintenance starts",
+for (const selector of ["parent", "issue"]) {
+  await test(`${selector}: unsuccessful documentation blocks later Batch discovery, retaining its artifacts`, async (t) => {
+    const fixture = await batchDocumentationRun(
+      t,
+      [child(51, { labels: ["ready-for-agent", "Docs"] }), child(52)],
+      {
+        ...batchDocumentationConfig,
+        issueList: selector === "issue" ? [51, 52] : [],
+        maxBatchSize: 1,
+      },
     );
-    return list(...args);
-  };
-  const result = await fixture.run();
-  assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
-  assert.deepEqual(fixture.dispatched, [51]);
-  assert.equal(fixture.parent.state, "open");
-  assert.deepEqual(fixture.cleanup, [
-    (await implementationProgress(fixture.directory, 51)).worktree,
-  ]);
-  const progress = await implementationProgress(fixture.directory, 100);
-  await access(progress.worktree);
-  await access(progress.invocation!.path);
-});
+    const close = fixture.dependencies.tracker.closeTicket.bind(
+      fixture.dependencies.tracker,
+    );
+    fixture.dependencies.tracker.closeTicket = async (repository, number) => {
+      await close(repository, number);
+      if (number === 100) fixture.maintenance[0]!.stateReason = "not_planned";
+    };
+    const list = fixture.dependencies.tracker.listChildrenPage.bind(
+      fixture.dependencies.tracker,
+    );
+    fixture.dependencies.tracker.listChildrenPage = async (...args) => {
+      assert.equal(
+        fixture.maintenance.length,
+        0,
+        "no discovery after maintenance starts",
+      );
+      return list(...args);
+    };
+    const getTicket = fixture.dependencies.tracker.getTicket.bind(
+      fixture.dependencies.tracker,
+    );
+    fixture.dependencies.tracker.getTicket = async (repository, number) => {
+      if (number === 52)
+        assert.equal(
+          fixture.maintenance.length,
+          0,
+          "no discovery after maintenance starts",
+        );
+      return getTicket(repository, number);
+    };
+    const result = await fixture.run(
+      selector === "issue" ? ["--issue"] : ["--parent", "48"],
+    );
+    assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
+    assert.deepEqual(fixture.dispatched, [51]);
+    assert.equal(fixture.parent.state, "open");
+    assert.deepEqual(fixture.writes, ["label:51", "assignee:51"]);
+    assert.deepEqual(fixture.cleanup, [
+      (await implementationProgress(fixture.directory, 51)).worktree,
+    ]);
+    const progress = await implementationProgress(fixture.directory, 100);
+    await access(progress.worktree);
+    await access(progress.invocation!.path);
+  });
+}
 
 await test("recovery uses persisted delivery labels after a partial Batch was interrupted", async (t) => {
   const tickets = [51, 52].map((number) =>

@@ -262,6 +262,7 @@ export interface BatchProgress {
   target_branch: string;
   tickets: number[];
   completed?: boolean;
+  deliveredWork?: true;
   documentation?: string;
 }
 

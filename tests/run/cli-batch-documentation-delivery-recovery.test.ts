@@ -23,6 +23,62 @@ import {
 } from "../support/scripted-adapter.ts";
 import { promptAssignment } from "../support/prompt-assignment.ts";
 
+await test("each successful Issue List Batch completes its maintenance before the next discovery and final notification", async (t) => {
+  const tickets = [51, 52].map((number) =>
+    child(number, { labels: ["ready-for-agent", "Docs"] }),
+  );
+  const fixture = await batchDocumentationRun(t, tickets, {
+    ...batchDocumentationConfig,
+    issueList: [52, 51],
+    maxBatchSize: 1,
+  });
+  const notifications = observeNotifications(fixture.dependencies);
+  const tracker = fixture.dependencies.tracker;
+  const getTicket = tracker.getTicket.bind(tracker);
+  tracker.getTicket = async (repository, number) => {
+    if (number === 52 && tickets[0]!.state === "closed")
+      assert.equal(fixture.maintenance[0]?.stateReason, "completed");
+    return getTicket(repository, number);
+  };
+
+  const result = await fixture.run(["--issue"]);
+
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(fixture.events, [
+    "implement",
+    "close:51",
+    "maintenance:100",
+    "document",
+    "close:100",
+    "implement",
+    "close:52",
+    "maintenance:101",
+    "document",
+    "close:101",
+  ]);
+  assert.equal(fixture.cleanup.length, 4);
+  assert.deepEqual(
+    notifications.map(
+      ({ notification }) =>
+        notification.type === "process" &&
+        (notification.event === "batch_completed"
+          ? notification.completedIssues
+          : notification.event),
+    ),
+    [[51], [100], [52], [101], "run_completed"],
+  );
+  assert.ok(
+    notifications
+      .slice(1)
+      .every(
+        ({ status }) =>
+          status?.issues.find(({ issue }) => issue.issueNumber === 51)
+            ?.outcome === "completed",
+      ),
+  );
+});
+
 await test("Issue List recovery continues after delivery persisted before its maintenance association", async (t) => {
   const tickets = [51, 52].map((number) =>
     child(number, { labels: ["ready-for-agent", "Docs"] }),
@@ -176,8 +232,13 @@ await test("committed automatic documentation preserves its PR and context after
   assert.equal(fixture.cleanup.length, 2);
 });
 
-for (const failed of [false, true]) {
-  await test(`a delivery trigger survives a matching rerun of ${failed ? "a failed" : "an incomplete"} Batch`, async (t) => {
+for (const { failed, selector } of [
+  { failed: false, selector: "parent" },
+  { failed: true, selector: "parent" },
+  { failed: false, selector: "issue" },
+  { failed: true, selector: "issue" },
+]) {
+  await test(`${selector} delivery trigger survives a matching rerun of ${failed ? "a failed" : "an incomplete"} Batch`, async (t) => {
     const tickets = [
       child(51, { labels: ["ready-for-agent", "Docs"] }),
       child(52),
@@ -185,6 +246,7 @@ for (const failed of [false, true]) {
     ];
     const fixture = await batchDocumentationRun(t, tickets, {
       ...batchDocumentationConfig,
+      issueList: selector === "issue" ? [51, 52, 53] : [],
       maxBatchSize: 2,
       operationRetry: 0,
     });
@@ -218,7 +280,8 @@ for (const failed of [false, true]) {
       return interrupted ? "s" : "";
     };
 
-    const first = await fixture.run();
+    const scope = selector === "issue" ? ["--issue"] : ["--parent", "48"];
+    const first = await fixture.run(scope);
 
     assert.equal(first.summary.outcome, failed ? "failed" : "incomplete");
     assert.equal(first.exitCode, 1);
@@ -261,7 +324,7 @@ for (const failed of [false, true]) {
       (label) => label !== "Docs",
     );
     interrupted = false;
-    const resumed = await fixture.run();
+    const resumed = await fixture.run(scope);
 
     assert.equal(resumed.summary.outcome, "succeeded", JSON.stringify(resumed));
     assert.equal(resumed.exitCode, 0);
@@ -287,7 +350,10 @@ for (const failed of [false, true]) {
     );
     assert.equal(fixture.maintenance.length, 1);
     assert.equal(fixture.maintenance[0]!.stateReason, "completed");
-    assert.equal(fixture.parent.stateReason, "completed");
+    assert.equal(
+      fixture.parent.stateReason,
+      selector === "parent" ? "completed" : null,
+    );
     assert.ok(tickets.every((ticket) => ticket.stateReason === "completed"));
     assert.deepEqual(fixture.events, [
       "implement",
@@ -299,7 +365,7 @@ for (const failed of [false, true]) {
       "close:100",
       "implement",
       "close:53",
-      "close:48",
+      ...(selector === "parent" ? ["close:48"] : []),
     ]);
   });
 }

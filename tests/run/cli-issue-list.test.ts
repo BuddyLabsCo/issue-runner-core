@@ -11,7 +11,13 @@ import {
   createCliDependencies,
   testViewer,
 } from "../support/cli-dependencies.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import {
+  child,
+  parentDeliveryDependencies,
+  parentRun,
+} from "../support/parent-run.ts";
+import { observeNotifications } from "../support/scripted-adapter.ts";
+import { implementationProgress } from "../support/implementation-run.ts";
 
 async function issueListRun(
   t: TestContext,
@@ -52,36 +58,110 @@ await test("list discovery applies the operation retry policy to viewer lookup",
   );
 });
 
-await test("an explicit Issue List dispatches only selected Issues in ascending order up to the Batch size without parent discovery", async (t) => {
-  const fixture = await issueListRun(
-    t,
-    [child(54), child(51), child(53), child(52)],
-    [54, 53, 51],
-    2,
+await test("an explicit Issue List delivers successive bounded Batches, refreshing eligibility and base without Parent discovery", async (t) => {
+  const tickets = [51, 52, 53, 54, 55, 56].map((number) => child(number));
+  const fixture = parentDeliveryDependencies(
+    await issueListRun(t, tickets, [55, 52, 54, 51, 53], 2),
+    tickets,
   );
+  const { tracker, gitWorkspace } = fixture.dependencies;
+  tracker.getParent = async () => assert.fail("no Parent scope");
+  tracker.discoverParent = async () => assert.fail("no Parent discovery");
+  tracker.closeParent = async () => assert.fail("no Parent closure");
+  tracker.listBlockersPage = async (_repository, number) => ({
+    blockers: number === 52 ? [structuredClone(tickets[0]!)] : [],
+    nextPage: null,
+  });
   const requested: number[] = [];
-  const getTicket = fixture.dependencies.tracker.getTicket.bind(
-    fixture.dependencies.tracker,
-  );
-  fixture.dependencies.tracker.getTicket = async (repository, number) => {
+  const getTicket = tracker.getTicket.bind(tracker);
+  tracker.getTicket = async (repository, number) => {
     requested.push(number);
     return getTicket(repository, number);
   };
+  const bases: string[] = [];
+  gitWorkspace.fetchTargetBranch = async () => {
+    const base = String(bases.length + 1).repeat(40);
+    bases.push(base);
+    return base;
+  };
+  const notifications = observeNotifications(fixture.dependencies);
 
-  const result = await fixture.run(["--issue"]);
+  const result = await fixture.run();
 
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(fixture.closures.slice(0, 2).sort(), [51, 53]);
+  assert.deepEqual(fixture.closures.slice(2, 4).sort(), [52, 54]);
+  assert.deepEqual(fixture.closures.slice(4), [55]);
+  assert.equal(fixture.requests.length, 5);
+  assert.equal(fixture.merged.size, 5);
+  assert.deepEqual([...fixture.dispatched].sort(), [51, 52, 53, 54, 55]);
+  assert.equal(bases.length, 3);
+  for (const [index, members] of [[51, 53], [52, 54], [55]].entries()) {
+    for (const number of members) {
+      assert.equal(
+        (await implementationProgress(fixture.directory, number)).base,
+        bases[index],
+      );
+      const ticket = tickets.find((item) => item.number === number)!;
+      assert.equal(ticket.stateReason, "completed");
+      assert.deepEqual(ticket.assignees, ["runner"]);
+      assert.ok(ticket.labels?.includes("sandcastle:reserved"));
+    }
+  }
+  assert.deepEqual([...new Set(requested)], [51, 52, 53, 54, 55]);
+  assert.deepEqual(tickets[5], child(56));
+  assert.equal(fixture.writes.length, 10);
   assert.deepEqual(
-    [...fixture.dispatched].sort((a, b) => a - b),
-    [51, 53],
+    notifications.map(
+      ({ notification }) =>
+        notification.type === "process" &&
+        (notification.event === "batch_completed"
+          ? notification.completedIssues
+          : notification.event),
+    ),
+    [[51, 53], [52, 54], [55], "run_completed"],
   );
-  assert.deepEqual([...new Set(requested)], [51, 53, 54]);
-  assert.deepEqual(
-    [...fixture.writes].sort(),
-    ["label:51", "assignee:51", "label:53", "assignee:53"].sort(),
+  for (const { status } of notifications) {
+    assert.deepEqual(
+      status?.issues.map(({ issue }) => issue.issueNumber),
+      [51, 52, 53, 54, 55],
+    );
+    assert.equal(
+      status?.issues.find(({ issue }) => issue.issueNumber === 51)?.outcome,
+      "completed",
+    );
+  }
+});
+
+await test("a successful Batch refreshes ownership and stops when remaining open Issues become ineligible", async (t) => {
+  const tickets = [child(51), child(52)];
+  const fixture = parentDeliveryDependencies(
+    await issueListRun(t, tickets, undefined, 1),
+    tickets,
   );
+  const { tracker } = fixture.dependencies;
+  const close = tracker.closeTicket.bind(tracker);
+  tracker.closeTicket = async (repository, number) => {
+    await close(repository, number);
+    tickets[1]!.assignees = ["developer"];
+  };
+  let remainingReads = 0;
+  const getTicket = tracker.getTicket.bind(tracker);
+  tracker.getTicket = async (repository, number) => {
+    if (number === 52) remainingReads++;
+    return getTicket(repository, number);
+  };
+
+  const result = await fixture.run();
+
   assert.equal(result.summary.outcome, "incomplete");
   assert.equal(result.exitCode, 1);
-  assert.equal(result.summary.targetBranch, "default-branch");
+  assert.equal(remainingReads, 2);
+  assert.deepEqual(fixture.dispatched, [51]);
+  assert.deepEqual(fixture.closures, [51]);
+  assert.deepEqual(fixture.writes, ["label:51", "assignee:51"]);
+  assert.equal(tickets[1]!.state, "open");
 });
 
 await test("list discovery filters blocked, externally owned, unready and reserved work before filling the Batch", async (t) => {

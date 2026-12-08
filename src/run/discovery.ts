@@ -14,6 +14,8 @@ import { RunFault, type OperationOptions } from "./operations.ts";
 import type { RunContext } from "./run.ts";
 import type { RunScope } from "./scope.ts";
 import { viewerOf } from "./viewer.ts";
+import { restoreExecution } from "./execution-recovery.ts";
+import { verifiedPublication } from "./publication-evidence.ts";
 
 export type ReadOperation = <T>(
   operation: string,
@@ -116,6 +118,7 @@ function parseBatch(
     saved.target_branch !== expected.targetBranch ||
     !nonempty(saved.ownership_id) ||
     (saved.completed !== undefined && typeof saved.completed !== "boolean") ||
+    (saved.deliveredWork !== undefined && saved.deliveredWork !== true) ||
     (saved.documentation !== undefined &&
       (typeof saved.documentation !== "string" ||
         !/^[0-9a-f-]{36}$/u.test(saved.documentation))) ||
@@ -193,18 +196,89 @@ export async function eligibleIssueNumbers(input: {
   return eligible;
 }
 
+async function recoverLegacyDelivery(
+  input: Parameters<typeof selectIssueBatch>[0],
+  recorded: BatchProgress | undefined,
+  batchFile: string,
+): Promise<void> {
+  const { loaded, context, read, project, targetBranch } = input;
+  const { selector } = context.scope;
+  if (
+    !recorded?.completed ||
+    recorded.deliveredWork ||
+    recorded.documentation ||
+    selector.kind !== "issue" ||
+    !("issueList" in selector)
+  )
+    return;
+  for (const number of selector.issueList) {
+    const delivered = await read(
+      "read_completed_delivery_checkpoint",
+      `ticket:${number}`,
+      async () => {
+        try {
+          const progress = await restoreExecution({
+            file: executionCheckpointPath(
+              loaded.directory,
+              context.inputHash,
+              number,
+            ),
+            loaded,
+            project,
+            number,
+            repository: loaded.config.repository,
+            targetBranch,
+            documentation: false,
+            ownershipId: recorded.ownership_id,
+            inputHash: context.inputHash,
+            now: context.clock.now().getTime(),
+            scope: context.scope,
+          });
+          if (
+            !progress ||
+            !Array.isArray(progress.cleanup?.worktrees) ||
+            !progress.cleanup.worktrees.includes(progress.worktree)
+          )
+            return false;
+          return (
+            progress.noChange?.delivery?.phase === "delivered" ||
+            (progress.publication?.phase === "delivered" &&
+              verifiedPublication(progress).phase === "delivered")
+          );
+        } catch (error) {
+          context.operator.write(
+            `Completed Batch Issue #${number}: delivery context unavailable: ${String(error)}`,
+          );
+          return false;
+        }
+      },
+    );
+    if (!delivered) continue;
+    recorded.deliveredWork = true;
+    await read(
+      "save_batch_checkpoint",
+      batchFile,
+      () => saveProgress(batchFile, recorded),
+      { gateExemption: "persistence" },
+    );
+    return;
+  }
+}
+
 export async function selectIssueBatch(
   input: Parameters<typeof eligibleIssueNumbers>[0] & {
     targetBranch: string;
+    project: string;
     eligible?: number[];
   },
 ): Promise<{
   batch: number[];
   completedCheckpoint: boolean;
+  deliveredWork: boolean;
   ownershipId: string;
   documentation?: string;
   scheduleDocumentation: () => Promise<string>;
-  complete: () => Promise<void>;
+  complete: (delivered: boolean) => Promise<void>;
 }> {
   const { loaded, context, read } = input;
   const config = loaded.config;
@@ -231,6 +305,7 @@ export async function selectIssueBatch(
         targetBranch: input.targetBranch,
       })
     : undefined;
+  await recoverLegacyDelivery(input, recorded, batchFile);
   const eligible = input.eligible ?? (await eligibleIssueNumbers(input));
   const batch =
     (recorded && !recorded.completed ? recorded.tickets : undefined) ??
@@ -244,6 +319,11 @@ export async function selectIssueBatch(
         : context.ownershipId,
     ...ownership,
     tickets: batch,
+    // Carry verified delivery across later Batches, including all-no-work Batches.
+    ...(recorded?.deliveredWork ||
+    (recorded?.completed && recorded.documentation)
+      ? { deliveredWork: true }
+      : {}),
     ...(recorded && !recorded.completed && recorded.documentation
       ? { documentation: recorded.documentation }
       : {}),
@@ -258,23 +338,27 @@ export async function selectIssueBatch(
   return {
     batch,
     completedCheckpoint: recorded?.completed === true,
+    deliveredWork: progress.deliveredWork === true,
     ownershipId: progress.ownership_id,
     ...(progress.documentation
       ? { documentation: progress.documentation }
       : {}),
     scheduleDocumentation: async () => {
+      progress.deliveredWork = true;
       progress.documentation ??= randomUUID();
       await read("schedule_batch_documentation", batchFile, () =>
         saveProgress(batchFile, progress),
       );
       return progress.documentation;
     },
-    complete: () =>
-      read(
+    complete: (delivered) => {
+      if (delivered) progress.deliveredWork = true;
+      return read(
         "complete_batch_checkpoint",
         batchFile,
         () => saveProgress(batchFile, { ...progress, completed: true }),
         { gateExemption: "persistence" },
-      ),
+      );
+    },
   };
 }

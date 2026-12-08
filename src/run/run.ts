@@ -375,6 +375,7 @@ async function executeProject(
       tracker,
       context: scoped,
       read,
+      project: summary.project,
       targetBranch,
       ...(eligible ? { eligible } : {}),
       ...(options.issueTicket !== undefined
@@ -463,18 +464,28 @@ async function executeProject(
       maintenancePending: () => maintenancePending,
     });
   }
-  const tickets: Ticket[] = [];
-  for (const number of options.issueTicket !== undefined
-    ? [options.issueTicket]
-    : loaded.config.issueList) {
-    tickets.push(await readTicket(number));
+  if (options.issueTicket !== undefined)
+    return batch([await readTicket(options.issueTicket)]);
+  return runIssueList(loaded.config.issueList, readTicket, batch, selectBatch);
+}
+
+async function runIssueList(
+  numbers: number[],
+  readTicket: (number: number) => Promise<Ticket>,
+  batch: (
+    tickets: Ticket[],
+    selection: Awaited<ReturnType<typeof selectIssueBatch>>,
+  ) => Promise<RunSummary>,
+  selectBatch: (tickets: Ticket[]) => ReturnType<typeof selectIssueBatch>,
+): Promise<RunSummary> {
+  while (true) {
+    const tickets: Ticket[] = [];
+    for (const number of numbers) tickets.push(await readTicket(number));
+    const selection = await selectBatch(tickets);
+    const result = await batch(tickets, selection);
+    if (result.outcome !== "succeeded")
+      return selection.deliveredWork && result.outcome === "no_work"
+        ? { ...result, outcome: "succeeded" }
+        : result;
   }
-  const result = await batch(tickets);
-  return {
-    ...result,
-    outcome:
-      pending.batch.length > 0 && result.outcome === "no_work"
-        ? "succeeded"
-        : result.outcome,
-  };
 }
