@@ -139,7 +139,7 @@ await test("unmerged work never triggers documentation", async (t) => {
 });
 
 for (const stateReason of ["not_planned", "completed"] as const) {
-  await test(`numbered Issue recovery reports no_work immediately when retained work is externally ${stateReason}`, async (t) => {
+  await test(`numbered Issue recovery retains unmerged work when externally ${stateReason} without triggering maintenance`, async (t) => {
     const ticket = child(51, { labels: ["ready-for-agent", "Docs"] });
     const fixture = await batchDocumentationRun(t, [ticket]);
     const flags = ["--issue", "51", "--no-auto-merge"];
@@ -149,8 +149,13 @@ for (const stateReason of ["not_planned", "completed"] as const) {
 
     const result = await fixture.run(flags);
 
-    assert.equal(result.summary.outcome, "no_work", JSON.stringify(result));
-    assert.equal(result.exitCode, 0);
+    assert.equal(
+      result.summary.outcome,
+      stateReason === "completed" ? "incomplete" : "no_work",
+      JSON.stringify(result),
+    );
+    assert.equal(result.exitCode, stateReason === "completed" ? 1 : 0);
+    assert.deepEqual(fixture.requests, []);
     assert.deepEqual(fixture.dispatched, [51]);
     assert.equal(fixture.maintenance.length, 0);
     assert.deepEqual(fixture.cleanup, []);

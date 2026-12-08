@@ -16,8 +16,7 @@ export async function batchRun(t: TestContext) {
     issueList: [51, 52, 53],
   });
   const ready = new Set<number>();
-  const { merged } = fixture;
-  const requests: number[] = [];
+  const { merged, requests } = fixture;
   const state = {
     onChecks: async (number: number): Promise<RequiredCheck[]> => {
       assert.ok(number >= 81);
@@ -68,5 +67,5 @@ export async function batchRun(t: TestContext) {
       return state.onMerge(input.pullRequest.number);
     },
   });
-  return { ...fixture, children, ready, merged, requests, state };
+  return { ...fixture, ready, state };
 }

@@ -166,7 +166,7 @@ await test("a list of completed and cancelled Issues reports no_work without del
   assert.deepEqual(fixture.dispatched, []);
 });
 
-await test("a matching all-terminal Issue List reports no_work while retaining its recorded Batch", async (t) => {
+await test("a matching all-terminal Issue List retains its unresolved Batch and reports incomplete", async (t) => {
   const tickets = [child(51), child(52)];
   const fixture = await issueListRun(t, tickets);
   assert.equal((await fixture.run()).summary.outcome, "incomplete");
@@ -182,8 +182,13 @@ await test("a matching all-terminal Issue List reports no_work while retaining i
 
   const result = await fixture.run();
 
-  assert.equal(result.summary.outcome, "no_work");
-  assert.equal(result.exitCode, 0);
+  assert.equal(result.summary.outcome, "incomplete");
+  assert.equal(result.exitCode, 1);
+  assert.ok(
+    result.summary.tickets?.some(
+      ({ ticket, status }) => ticket === 51 && status === "incomplete",
+    ),
+  );
   assert.deepEqual([...fixture.dispatched].sort(), [51, 52]);
   assert.deepEqual(
     await Promise.all(

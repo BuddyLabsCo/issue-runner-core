@@ -153,7 +153,7 @@ for (const recover of [false, true]) {
   });
 }
 
-await test("a cancelled Batch member does not let an unfinished member bypass the integration barrier", async (t) => {
+await test("a cancelled and an unfinished Batch member do not block eligible sibling delivery", async (t) => {
   const children = [child(51), child(52), child(53)];
   const fixture = await parentDeliveryRun(t, children);
   const { tracker } = fixture.dependencies;
@@ -168,11 +168,13 @@ await test("a cancelled Batch member does not let an unfinished member bypass th
   };
   assert.equal((await fixture.run()).summary.outcome, "incomplete");
   assert.deepEqual(fixture.dispatched, [53]);
-  assert.deepEqual(fixture.closures, []);
-  assert.equal(fixture.merged.size, 0);
+  assert.deepEqual(fixture.closures, [53]);
+  assert.equal(fixture.merged.size, 1);
+  assert.equal(fixture.parent.state, "open");
+  assert.equal(children[1]!.state, "open");
   assert.equal(
     (await implementationProgress(fixture.directory, 53)).publication?.phase,
-    "checks_ready",
+    "delivered",
   );
 });
 

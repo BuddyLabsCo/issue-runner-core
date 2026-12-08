@@ -17,6 +17,11 @@ import {
   publish,
 } from "../support/implementation-run.ts";
 import { child } from "../support/parent-run.ts";
+import {
+  observeNotifications,
+  sessionClosures,
+} from "../support/scripted-adapter.ts";
+import { promptAssignment } from "../support/prompt-assignment.ts";
 
 await test("Issue List recovery continues after delivery persisted before its maintenance association", async (t) => {
   const tickets = [51, 52].map((number) =>
@@ -170,3 +175,131 @@ await test("committed automatic documentation preserves its PR and context after
   assert.deepEqual(fixture.events, events);
   assert.equal(fixture.cleanup.length, 2);
 });
+
+for (const failed of [false, true]) {
+  await test(`a delivery trigger survives a matching rerun of ${failed ? "a failed" : "an incomplete"} Batch`, async (t) => {
+    const tickets = [
+      child(51, { labels: ["ready-for-agent", "Docs"] }),
+      child(52),
+      child(53),
+    ];
+    const fixture = await batchDocumentationRun(t, tickets, {
+      ...batchDocumentationConfig,
+      maxBatchSize: 2,
+      operationRetry: 0,
+    });
+    const { codeHost, terminalPlugin, operator, adapter } =
+      fixture.dependencies;
+    const notifications = observeNotifications(fixture.dependencies);
+    const closeSession = sessionClosures(adapter);
+    const submit = terminalPlugin.onInput.bind(terminalPlugin);
+    const checks = codeHost.checksFor.bind(codeHost);
+    let interrupted = true;
+    terminalPlugin.onInput = async (tab, text, chord) => {
+      await submit(tab, text, chord);
+      if (
+        interrupted &&
+        failed &&
+        text.startsWith("Implementation assignment\n") &&
+        promptAssignment(text).ticket === 52
+      )
+        closeSession(tab);
+    };
+    codeHost.checksFor = async (repository, number) => {
+      const pr = (await codeHost.listPullRequests()).find(
+        (pr) => pr.number === number,
+      )!;
+      if (interrupted && !failed && pr.branch.endsWith("/ticket-52"))
+        throw new Error("Issue checks unavailable");
+      return checks(repository, number);
+    };
+    operator.pause = async (message) => {
+      assert.match(message, /Issue checks unavailable/u);
+      return interrupted ? "s" : "";
+    };
+
+    const first = await fixture.run();
+
+    assert.equal(first.summary.outcome, failed ? "failed" : "incomplete");
+    assert.equal(first.exitCode, 1);
+    const delivered = await implementationProgress(fixture.directory, 51);
+    const retained = await implementationProgress(fixture.directory, 52);
+    assert.equal(delivered.publication?.phase, "delivered");
+    assert.ok(delivered.publication?.deliveryLabels?.includes("Docs"));
+    assert.ok(existsSync(retained.worktree));
+    assert.equal(retained.cleanup, undefined);
+    const deliveredPR = delivered.publication.pullRequest!.number;
+    assert.deepEqual(fixture.requests, [deliveredPR]);
+    assert.equal(tickets[0]!.stateReason, "completed");
+    assert.equal(tickets[1]!.state, "open");
+    assert.equal(tickets[2]!.state, "open");
+    assert.deepEqual(tickets[2]!.assignees, []);
+    assert.ok(!fixture.writes.some((write) => write.endsWith(":53")));
+    assert.equal(fixture.parent.state, "open");
+    assert.equal(fixture.maintenance.length, 0);
+    assert.ok(
+      !notifications.some(
+        ({ notification }) =>
+          notification.type === "process" &&
+          notification.event === "batch_completed",
+      ),
+    );
+    const recovery = path.join(fixture.directory, "recovery");
+    const batchFile = path.join(
+      recovery,
+      (await readdir(recovery)).find((file) => file.endsWith("-batch.json"))!,
+    );
+    const pending = JSON.parse(
+      await readFile(batchFile, "utf8"),
+    ) as BatchProgress;
+    assert.deepEqual(pending.tickets, [51, 52]);
+    assert.equal(pending.completed, undefined);
+    assert.equal(pending.documentation, undefined);
+
+    // The confirmed delivery labels, not mutable tracker labels, trigger maintenance.
+    tickets[0]!.labels = tickets[0]!.labels!.filter(
+      (label) => label !== "Docs",
+    );
+    interrupted = false;
+    const resumed = await fixture.run();
+
+    assert.equal(resumed.summary.outcome, "succeeded", JSON.stringify(resumed));
+    assert.equal(resumed.exitCode, 0);
+    const prs = await codeHost.listPullRequests();
+    assert.equal(prs.length, 3);
+    assert.ok(prs.every((pr) => pr.state === "merged"));
+    assert.equal(fixture.requests.length, 3);
+    assert.equal(
+      fixture.requests.filter((number) => number === deliveredPR).length,
+      1,
+    );
+    assert.equal(
+      fixture.dispatched.filter((number) => number === 51).length,
+      1,
+    );
+    assert.equal(
+      (await implementationProgress(fixture.directory, 51)).execution_id,
+      delivered.execution_id,
+    );
+    assert.equal(
+      (await implementationProgress(fixture.directory, 52)).execution_id,
+      retained.execution_id,
+    );
+    assert.equal(fixture.maintenance.length, 1);
+    assert.equal(fixture.maintenance[0]!.stateReason, "completed");
+    assert.equal(fixture.parent.stateReason, "completed");
+    assert.ok(tickets.every((ticket) => ticket.stateReason === "completed"));
+    assert.deepEqual(fixture.events, [
+      "implement",
+      "implement",
+      "close:51",
+      "close:52",
+      "maintenance:100",
+      "document",
+      "close:100",
+      "implement",
+      "close:53",
+      "close:48",
+    ]);
+  });
+}

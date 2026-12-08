@@ -428,16 +428,6 @@ export async function integrateBatch(input: {
   results: RunSummary[];
 }): Promise<RunSummary[]> {
   const { batch, ready, results } = input;
-  if (
-    batch.some(
-      (number, index) =>
-        !ready.has(number) &&
-        results[index]!.outcome !== "no_work" &&
-        results[index]!.outcome !== "succeeded" &&
-        results[index]!.outcome !== "failed",
-    )
-  )
-    return results;
   const ordered = [...ready].sort(
     ([, a], [, b]) =>
       Date.parse(a.pullRequest.createdAt) -
@@ -449,7 +439,6 @@ export async function integrateBatch(input: {
     if (results[index]!.outcome === "failed") continue;
     const result = await integration.complete();
     results[index] = result;
-    if (result.outcome !== "succeeded" && result.outcome !== "failed") break;
   }
   return results;
 }
