@@ -5,7 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import type { BatchProgress } from "../../src/recovery.ts";
 import { validConfig } from "../support/cli-project.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import { child, parentDeliveryRun, parentRun } from "../support/parent-run.ts";
+import { implementationProgress } from "../support/implementation-run.ts";
 import { updateConfig } from "../support/run-scope.ts";
 
 await test("a recorded unfinished Batch keeps every member when maxBatchSize is lowered", async (t) => {
@@ -119,4 +120,56 @@ await test("a live old-format Batch checkpoint fails closed and is retained", as
   assert.match(result.summary.failure!, /invalid Batch checkpoint/u);
   assert.deepEqual(fixture.dispatched, []);
   assert.equal(await readFile(batchFile, "utf8"), old);
+});
+
+await test("a matching rerun continues after a completed Batch checkpoint without replaying delivery", async (t) => {
+  const tickets = [child(51), child(52), child(53)];
+  const fixture = await parentDeliveryRun(t, tickets, {
+    ...validConfig,
+    issueList: [51, 52, 53],
+    maxBatchSize: 1,
+  });
+  const { tracker } = fixture.dependencies;
+  const getTicket = tracker.getTicket.bind(tracker);
+  const recovery = path.join(fixture.directory, "recovery");
+  tracker.getTicket = async (repository, number) => {
+    if (number === 51 && tickets[0]!.state === "closed") {
+      const file = (await readdir(recovery)).find((name) =>
+        name.endsWith("-batch.json"),
+      )!;
+      const checkpoint = JSON.parse(
+        await readFile(path.join(recovery, file), "utf8"),
+      ) as BatchProgress;
+      if (checkpoint.completed) fixture.controller.abort();
+    }
+    return getTicket(repository, number);
+  };
+
+  assert.equal((await fixture.run(["--issue"])).summary.outcome, "cancelled");
+  assert.deepEqual(fixture.closures, [51]);
+  assert.deepEqual(fixture.dispatched, [51]);
+  const original = await implementationProgress(fixture.directory, 51);
+  const file = (await readdir(recovery)).find((name) =>
+    name.endsWith("-batch.json"),
+  )!;
+  const checkpoint = JSON.parse(
+    await readFile(path.join(recovery, file), "utf8"),
+  ) as BatchProgress;
+  assert.equal(checkpoint.completed, true);
+  assert.deepEqual(checkpoint.tickets, [51]);
+  tracker.getTicket = getTicket;
+  fixture.dependencies.signal = new AbortController().signal;
+
+  const result = await fixture.run(["--issue"]);
+
+  assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(fixture.dispatched, [51, 52, 53]);
+  assert.deepEqual(fixture.closures, [51, 52, 53]);
+  assert.equal(fixture.requests.length, 3);
+  assert.equal(fixture.writes.length, 6);
+  assert.deepEqual(
+    await implementationProgress(fixture.directory, 51),
+    original,
+  );
 });

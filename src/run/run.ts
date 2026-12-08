@@ -463,18 +463,30 @@ async function executeProject(
       maintenancePending: () => maintenancePending,
     });
   }
-  const tickets: Ticket[] = [];
-  for (const number of options.issueTicket !== undefined
-    ? [options.issueTicket]
-    : loaded.config.issueList) {
-    tickets.push(await readTicket(number));
+  if (options.issueTicket !== undefined)
+    return batch([await readTicket(options.issueTicket)]);
+  return runIssueList(
+    loaded.config.issueList,
+    readTicket,
+    batch,
+    pending.batch.length > 0 || pending.completedCheckpoint,
+  );
+}
+
+async function runIssueList(
+  numbers: number[],
+  readTicket: (number: number) => Promise<Ticket>,
+  batch: (tickets: Ticket[]) => Promise<RunSummary>,
+  completedBatch: boolean,
+): Promise<RunSummary> {
+  while (true) {
+    const tickets: Ticket[] = [];
+    for (const number of numbers) tickets.push(await readTicket(number));
+    const result = await batch(tickets);
+    if (result.outcome !== "succeeded")
+      return completedBatch && result.outcome === "no_work"
+        ? { ...result, outcome: "succeeded" }
+        : result;
+    completedBatch = true;
   }
-  const result = await batch(tickets);
-  return {
-    ...result,
-    outcome:
-      pending.batch.length > 0 && result.outcome === "no_work"
-        ? "succeeded"
-        : result.outcome,
-  };
 }
