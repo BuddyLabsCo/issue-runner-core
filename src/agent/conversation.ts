@@ -396,6 +396,13 @@ export class NativeConversation {
     return ready;
   }
 
+  restoreAssignment(file: string) {
+    if (this.activeHandoff === file) return;
+    // Switching observation does not dispatch input or invalidate Session readiness.
+    this.recheckPending = false;
+    this.activeHandoff = file;
+  }
+
   settleAssignment() {
     this.ready = false;
     delete this.activeHandoff;

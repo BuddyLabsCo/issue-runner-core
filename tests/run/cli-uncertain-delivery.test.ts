@@ -45,10 +45,11 @@ for (const decision of [
           ...base,
           async resumeSession(options) {
             const opened = await base.resumeSession(options);
-            resumes.push({
-              handle: opened.handle,
-              reference: options.nativeSessionReference,
-            });
+            if (!options.label.endsWith(" (manual)"))
+              resumes.push({
+                handle: opened.handle,
+                reference: options.nativeSessionReference,
+              });
             return opened;
           },
           async subscribeSessionEvents(
@@ -140,6 +141,7 @@ for (const decision of [
           assert.match((await rerun).summary.tickets![0]!.detail, /CI-ready/);
           assert.equal(messages.length, decision === "rerun-retry" ? 2 : 1);
           assert.ok(allMessages.every(({ text }) => text !== "continue"));
+          if (decision === "rerun") assert.deepEqual(resumes, []);
           if (decision === "rerun-retry") {
             assert.equal(messages[0]!.text, messages[1]!.text);
             assert.equal(messages[0]!.assignmentId, messages[1]!.assignmentId);

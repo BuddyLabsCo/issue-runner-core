@@ -27,6 +27,7 @@ export async function probeSession(
   > & {
     issue: number;
     restored?: ProbeProgress;
+    resumeHandoffPath?: string;
     next: (id: string, previous?: ProbeProgress) => ProbeProgress;
     allocated?: (file: string) => Promise<void>;
     limits: { agentRecoveryLimit: number; handoffCorrectionLimit: number };
@@ -121,7 +122,9 @@ export async function probeSession(
         continue;
       }
       if (observed.kind === "valid") {
-        input.conversation.settleAssignment();
+        if (input.resumeHandoffPath)
+          input.conversation.restoreAssignment(input.resumeHandoffPath);
+        else input.conversation.settleAssignment();
         return observed.result;
       }
       if (resumeIfMissing) {

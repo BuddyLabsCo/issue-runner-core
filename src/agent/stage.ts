@@ -232,7 +232,10 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         ...(sessionid() ? { nativeSessionReference: sessionid()! } : {}),
       },
     });
-    const runProbe = async (restored?: typeof stage.probe) => {
+    const runProbe = async (
+      restored?: typeof stage.probe,
+      resumeHandoffPath?: string,
+    ) => {
       const ref = await probeSession({
         conversation,
         persist,
@@ -241,6 +244,7 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
         submit,
         issue: progress.ticket,
         ...(restored ? { restored } : {}),
+        ...(resumeHandoffPath ? { resumeHandoffPath } : {}),
         limits: loaded.config,
         validateIdentity,
         prepareRetry: async () => {
@@ -267,11 +271,14 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       expected = sessionid();
       await persist();
     };
-    const open = async (beforeProbe?: () => Promise<boolean>) => {
+    const open = async (
+      beforeProbe?: () => Promise<boolean>,
+      resumeHandoffPath?: string,
+    ) => {
       await openSession();
       if (identityVerified || (await beforeProbe?.())) return;
       if (primaryExecution && !stage.invocation) progress.phase = "probing";
-      await runProbe();
+      await runProbe(undefined, resumeHandoffPath);
     };
     if (restoredProbe) {
       if (
@@ -342,6 +349,10 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       scope: submissionScope,
       submit,
       recheck: recheckBusiness,
+      prepareObservation: async () => {
+        await open(recheckBusiness, stage.invocation!.path);
+        return true;
+      },
       prepareAttempt: () => {
         delete stage.pendingPrompt;
       },
