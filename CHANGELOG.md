@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.14
+## 2.0.0
 
 - perf: [issue-514] batch Windows MCP registry permission checks (#522)
 - fix: [issue-517] continue Issue Lists across successful Batches (#521)
