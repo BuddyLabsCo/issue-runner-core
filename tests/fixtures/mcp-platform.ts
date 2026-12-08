@@ -73,6 +73,7 @@ if (args[0] === "mcp") {
   let discovered = false;
   dependencies.tracker.readIssueStart = async (...args) => {
     if (scenario === "success" && args[1] === 51 && !discovered) {
+      console.log("Initial discovery waiting");
       await gate("release-discovery");
       discovered = true;
       children[1]!.state = "open";

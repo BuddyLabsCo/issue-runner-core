@@ -107,6 +107,20 @@ await test(
       (await client.listTools()).tools.map((tool) => tool.name),
       ["listRuns", "getRunStatus", "respondToPause", "endRun"],
     );
+    const waitForOutput = async (
+      launch: (typeof launches)[number],
+      marker: string,
+      attempts = 100,
+    ) => {
+      for (let i = 0; i < attempts && !launch.output().includes(marker); i++)
+        await delay(50);
+      assert.ok(launch.output().includes(marker), launch.output());
+    };
+    // Windows registration can perform two consecutive 10s PowerShell checks.
+    await Promise.all([
+      waitForOutput(launches[0]!, "Audit write failed", 600),
+      waitForOutput(launches[1]!, "Issue unavailable", 600),
+    ]);
     const publicResults: string[] = [];
     const list = async () => {
       const result = await client.callTool({ name: "listRuns", arguments: {} });
@@ -117,11 +131,7 @@ await test(
     let runs: LiveRun[] = [];
     for (let i = 0; i < 100; i++) {
       runs = await list();
-      if (
-        runs.length === 2 &&
-        runs.some((run) => run.state === "paused") &&
-        launches[1]!.output().includes("Issue unavailable")
-      )
+      if (runs.length === 2 && runs.some((run) => run.state === "paused"))
         break;
       await delay(50);
     }
@@ -186,20 +196,22 @@ await test(
       join(registry, second.run.runId),
       secondPath,
     ];
-    for (const protectedPath of protectedPaths) {
-      if (process.platform === "win32") {
-        // Verify owner and every access rule independently of the registry's implementation.
-        execFileSync(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$acl = Get-Acl -LiteralPath $env:RUNNER_TEST_RECORD; $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $sid) { exit 1 }; if (@($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -ne $sid }).Count -ne 0) { exit 1 }; if ($acl.Access.Count -eq 0) { exit 1 }",
-          ],
-          { env: { ...env, RUNNER_TEST_RECORD: protectedPath } },
-        );
-      } else {
+    if (process.platform === "win32") {
+      // Verify owner and every access rule independently of the registry's implementation.
+      execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$ErrorActionPreference = 'Stop'; $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; foreach ($path in (ConvertFrom-Json -InputObject $env:RUNNER_TEST_RECORDS)) { $acl = Get-Acl -LiteralPath $path; if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $sid) { exit 1 }; if (@($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -ne $sid }).Count -ne 0) { exit 1 }; if ($acl.Access.Count -eq 0) { exit 1 } }",
+        ],
+        {
+          env: { ...env, RUNNER_TEST_RECORDS: JSON.stringify(protectedPaths) },
+        },
+      );
+    } else {
+      for (const protectedPath of protectedPaths) {
         const info = await stat(protectedPath);
         assert.equal(info.uid, process.getuid?.());
         assert.equal(info.mode & 0o077, 0);
@@ -358,13 +370,7 @@ await test(
       (duplicate.structuredContent as ErrorDetail | undefined)?.code,
       "PAUSE_NOT_FOUND",
     );
-    for (
-      let i = 0;
-      i < 100 && !launches[0]!.output().includes("Branch unavailable");
-      i++
-    )
-      await delay(50);
-    assert.match(launches[0]!.output(), /Branch unavailable/u);
+    await waitForOutput(launches[0]!, "Branch unavailable");
     const resumed = (await list()).find(
       ({ run }) => run.repository === "owner/first",
     );
@@ -376,6 +382,7 @@ await test(
       (await respond(first.run.runId, branchPause.pauseId, "retry")).content,
       [],
     );
+    await waitForOutput(launches[0]!, "Press any key to exit");
     let completed = await status(first.run.runId);
     for (let i = 0; i < 100 && completed.state !== "completed"; i++) {
       await delay(50);
