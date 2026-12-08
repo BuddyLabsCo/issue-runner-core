@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import {
   listWindowsRegistryRuns,
   verifyWindowsRegistryPaths,
+  windowsRegistryPaths,
 } from "./windows-registry-access.ts";
 import {
   PauseResponseError,
@@ -73,10 +74,7 @@ async function privatePath(
   );
 }
 
-const registryPaths = (root: string, create = false) => [
-  { path: dirname(root), directory: true, parent: true, create },
-  { path: root, directory: true, create },
-];
+const connectionFilename = "connection.json";
 const connectionPaths = (directory: string, file: string, protect = false) => [
   { path: directory, directory: true, protect },
   { path: file, directory: false, protect },
@@ -84,7 +82,7 @@ const connectionPaths = (directory: string, file: string, protect = false) => [
 
 async function verifyRegistry(root: string, create: boolean): Promise<void> {
   if (process.platform === "win32") {
-    await verifyWindowsRegistryPaths(registryPaths(root, create));
+    await verifyWindowsRegistryPaths(windowsRegistryPaths(root, create));
     return;
   }
   if (create) await mkdir(root, { recursive: true, mode: 0o700 });
@@ -201,7 +199,7 @@ export async function registerLiveRun(
     await verifyRegistry(root, true);
     await mkdir(directory, { mode: 0o700 });
     created = true;
-    const file = join(directory, "connection.json");
+    const file = join(directory, connectionFilename);
     await writeFile(file, "", { mode: 0o600, flag: "wx" });
     await verifyConnectionPaths(directory, file, true);
     await new Promise<void>((resolve, reject) => {
@@ -237,12 +235,12 @@ async function verifyRunConnection(
   if (!uuid.test(runId)) return;
   try {
     const directory = join(root, runId);
-    const file = join(directory, "connection.json");
+    const file = join(directory, connectionFilename);
     if (process.platform === "win32" && verifyRoot) {
-      await verifyWindowsRegistryPaths([
-        ...registryPaths(root),
-        ...connectionPaths(directory, file),
-      ]);
+      await verifyWindowsRegistryPaths(
+        windowsRegistryPaths(root),
+        connectionPaths(directory, file),
+      );
     } else {
       if (verifyRoot) await verifyRegistry(root, false);
       await verifyConnectionPaths(directory, file);
@@ -389,12 +387,12 @@ export async function listLiveRuns(): Promise<LiveRun[]> {
     let runs: (RunStatus | undefined)[];
     const verified =
       process.platform === "win32"
-        ? await listWindowsRegistryRuns(registryPaths(root), uuid)
+        ? await listWindowsRegistryRuns(root, uuid, connectionFilename)
         : undefined;
     if (verified) {
       runs = await Promise.all(
         verified.map((entry) =>
-          discover(join(root, entry, "connection.json"), entry),
+          discover(join(root, entry, connectionFilename), entry),
         ),
       );
     } else {

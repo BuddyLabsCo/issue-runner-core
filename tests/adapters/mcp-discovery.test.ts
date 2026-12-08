@@ -251,6 +251,7 @@ await test(
           (result.structuredContent as ErrorDetail | undefined)?.code,
           "RUN_NOT_FOUND",
         );
+        publicResults.push(JSON.stringify(result));
       }
     };
     for (const [target, mode] of [

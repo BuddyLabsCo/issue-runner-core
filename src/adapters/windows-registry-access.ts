@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 interface RegistryPath {
@@ -9,6 +9,14 @@ interface RegistryPath {
   protect?: boolean;
   parent?: boolean;
 }
+
+export const windowsRegistryPaths = (
+  root: string,
+  create = false,
+): RegistryPath[] => [
+  { path: dirname(root), directory: true, parent: true, create },
+  { path: root, directory: true, create },
+];
 
 // Windows PowerShell uses .NET directory creation with an explicit security
 // descriptor, so concurrent launches never see a newly created public directory.
@@ -47,14 +55,14 @@ if (-not $request.paths) { throw 'Missing registry paths' }
 foreach ($entry in $request.paths) {
   Assert-RegistryPath $entry
 }
-if ($request.discoveryPattern) {
-  $root = $request.paths[-1].path
+if ($request.discovery) {
+  $root = $request.discovery.root
   $valid = @(foreach ($runId in (Get-ChildItem -LiteralPath $root -Force -Name)) {
-    if ($runId -cnotmatch $request.discoveryPattern) { continue }
+    if ($runId -cnotmatch $request.discovery.pattern) { continue }
     $directory = [System.IO.Path]::Combine($root, $runId)
     try {
       Assert-RegistryPath @{ path = $directory; directory = $true }
-      Assert-RegistryPath @{ path = [System.IO.Path]::Combine($directory, 'connection.json'); directory = $false }
+      Assert-RegistryPath @{ path = [System.IO.Path]::Combine($directory, $request.discovery.filename); directory = $false }
       $runId
     } catch {
       # An invalid or exited Run must not invalidate any other Run.
@@ -67,7 +75,7 @@ exit 0
 
 async function runRegistryChecks(
   paths: RegistryPath[],
-  discoveryPattern?: string,
+  discovery?: { root: string; pattern: string; filename: string },
 ): Promise<string> {
   const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
   const { stdout } = await promisify(execFile)(
@@ -78,7 +86,7 @@ async function runRegistryChecks(
         ...process.env,
         RUNNER_REGISTRY_PATHS: JSON.stringify({
           paths,
-          discoveryPattern,
+          discovery,
         }),
       },
       windowsHide: true,
@@ -90,21 +98,36 @@ async function runRegistryChecks(
 
 export async function verifyWindowsRegistryPaths(
   paths: RegistryPath[],
+  recordPaths?: RegistryPath[],
 ): Promise<void> {
-  await runRegistryChecks(paths);
+  try {
+    await runRegistryChecks(recordPaths ? [...paths, ...recordPaths] : paths);
+  } catch (error) {
+    if (!recordPaths || !batchKilled(error)) throw error;
+    // Retain the original independent timeout bounds and parent-first checks.
+    await runRegistryChecks(paths);
+    await runRegistryChecks(recordPaths);
+  }
 }
 
+const batchKilled = (error: unknown) =>
+  error instanceof Error && "killed" in error && error.killed === true;
+
 export async function listWindowsRegistryRuns(
-  paths: RegistryPath[],
+  root: string,
   uuid: RegExp,
+  filename: string,
 ): Promise<string[] | undefined> {
   let stdout: string;
   try {
-    stdout = await runRegistryChecks(paths, uuid.source);
+    stdout = await runRegistryChecks(windowsRegistryPaths(root), {
+      root,
+      pattern: uuid.source,
+      filename,
+    });
   } catch (error) {
     // A batch timeout must not hide independently verifiable Runs.
-    if (error instanceof Error && "killed" in error && error.killed === true)
-      return;
+    if (batchKilled(error)) return;
     throw error;
   }
   const output: unknown = JSON.parse(stdout);
