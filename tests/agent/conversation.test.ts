@@ -12,79 +12,94 @@ import {
 import { deferred } from "../support/implementation-run.ts";
 import type { AgentMessage, PlatformAdapter } from "../../src/adapter.ts";
 
-await test("a timed-out submission retains its per-Session queue position until acknowledgement", async (t) => {
-  const entered = deferred<void>();
-  const ack = deferred<void>();
-  const messages: AgentMessage[] = [];
-  const adapter: PlatformAdapter = {
-    async startSession() {
-      return { handle: {} };
-    },
-    async resumeSession() {
-      assert.fail("unexpected resume");
-    },
-    async sendMessage(_handle, message) {
-      messages.push(message);
-      if (messages.length === 1) {
-        entered.resolve();
-        await ack.promise;
+for (const decision of ["dispatch", "cancel"] as const) {
+  await test(
+    `queued submission waits for a timed-out predecessor: ${decision}`,
+    { timeout: 10_000 },
+    async (t) => {
+      const entered = deferred<void>();
+      const ack = deferred<void>();
+      const messages: AgentMessage[] = [];
+      const adapter: PlatformAdapter = {
+        async startSession() {
+          return { handle: {} };
+        },
+        async resumeSession() {
+          assert.fail("unexpected resume");
+        },
+        async sendMessage(_handle, message) {
+          messages.push(message);
+          if (messages.length === 1) {
+            entered.resolve();
+            await ack.promise;
+          }
+        },
+        async closeSession() {
+          /* Owned representation released. */
+        },
+        async dispose() {
+          /* No Run-level resources. */
+        },
+      };
+      const conversation = new NativeConversation(ownSessions(adapter));
+      await conversation.open(
+        { cwd: tmpdir(), label: "test" },
+        { start: "agent", resume: "agent {sessionref}" },
+      );
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const first = conversation.submit({
+        text: "line one\nline two\n",
+        assignmentId: "assignment",
+        handoffPath: path.join(tmpdir(), "test-first.json"),
+        messageId: randomUUID(),
+      });
+      const timedOut = assert.rejects(
+        first,
+        /message delivery is uncertain.*timed out/,
+      );
+      await entered.promise;
+      t.mock.timers.tick(60_000);
+      await timedOut;
+      const second = conversation.submit({
+        text: "next",
+        assignmentId: "assignment",
+        handoffPath: path.join(tmpdir(), "test-next.json"),
+        messageId: randomUUID(),
+      });
+      let settled = false;
+      const outcome = second.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      t.mock.timers.tick(60_001);
+      await setImmediate();
+      assert.equal(settled, false);
+      assert.deepEqual(
+        messages.map((message) => message.text),
+        ["line one\nline two\n"],
+      );
+      if (decision === "cancel") {
+        conversation.revoke();
+        await assert.rejects(second, { name: "AbortError" });
+        ack.resolve();
+        await setImmediate();
+        assert.equal(messages.length, 1);
+        await conversation.close();
+        return;
       }
+      ack.resolve();
+      assert.equal(await second, true);
+      await outcome;
+      assert.deepEqual(
+        messages.map((message) => message.text),
+        ["line one\nline two\n", "next"],
+      );
+      assert.notEqual(messages[0]!.messageId, messages[1]!.messageId);
+      await conversation.close();
     },
-    async closeSession() {
-      /* Owned representation released. */
-    },
-    async dispose() {
-      /* No Run-level resources. */
-    },
-  };
-  const conversation = new NativeConversation(ownSessions(adapter));
-  await conversation.open(
-    { cwd: tmpdir(), label: "test" },
-    { start: "agent", resume: "agent {sessionref}" },
   );
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const first = conversation.submit({
-    text: "line one\nline two\n",
-    assignmentId: "assignment",
-    handoffPath: path.join(tmpdir(), "test-first.json"),
-    messageId: randomUUID(),
-  });
-  const timedOut = assert.rejects(
-    first,
-    /message delivery is uncertain.*timed out/,
-  );
-  await entered.promise;
-  t.mock.timers.tick(60_000);
-  await timedOut;
-  const expired = conversation.submit({
-    text: "expired retry",
-    assignmentId: "assignment",
-    handoffPath: path.join(tmpdir(), "test-expired.json"),
-    messageId: randomUUID(),
-  });
-  const expiredTimeout = assert.rejects(
-    expired,
-    /message delivery is uncertain.*timed out/,
-  );
-  t.mock.timers.tick(60_000);
-  await expiredTimeout;
-  const second = conversation.submit({
-    text: "next",
-    assignmentId: "assignment",
-    handoffPath: path.join(tmpdir(), "test-next.json"),
-    messageId: randomUUID(),
-  });
-  await setImmediate();
-  assert.deepEqual(
-    messages.map((message) => message.text),
-    ["line one\nline two\n"],
-  );
-  ack.resolve();
-  await second;
-  assert.deepEqual(
-    messages.map((message) => message.text),
-    ["line one\nline two\n", "next"],
-  );
-  assert.notEqual(messages[0]!.messageId, messages[1]!.messageId);
-  await conversation.close();
-});
+}

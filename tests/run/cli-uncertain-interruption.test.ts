@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/require-await -- Scripted external boundaries. */
 import assert from "node:assert/strict";
-import { access, writeFile } from "node:fs/promises";
+import fs, { access, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import test from "node:test";
 import type {
@@ -8,6 +10,8 @@ import type {
   AgentEvent,
   PlatformAdapter,
 } from "../../src/adapter.ts";
+import { testPause } from "../support/pause.ts";
+import { observeNotifications } from "../support/scripted-adapter.ts";
 import { child, parentDeliveryRun } from "../support/parent-run.ts";
 import type { TerminalConfirmations } from "../../src/run/confirmations.ts";
 import {
@@ -17,6 +21,129 @@ import {
   implementationProgress,
   publish,
 } from "../support/implementation-run.ts";
+
+for (const decision of ["dispatch", "cancel", "timeout"] as const) {
+  await test(
+    `ordinary Assignment delivery after a Run Pause: ${decision}`,
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await implementationRun(t);
+      const blocked = deferred<void>();
+      const dispatched = deferred<void>();
+      const ack = deferred<void>();
+      let control!: TerminalConfirmations;
+      let gateOpened = false;
+      Object.assign(fixture.dependencies, {
+        onPauseControl(value: TerminalConfirmations) {
+          control = value;
+          const advance = value.advance.bind(value);
+          value.advance = (scope, action, signal) => {
+            if (gateOpened && value.pauses.some((p) => p.scope.kind === "run"))
+              blocked.resolve();
+            return advance(scope, action, signal);
+          };
+        },
+      });
+      const notifications = observeNotifications(fixture.dependencies);
+      fixture.dependencies.operator.pause = async (message) => {
+        if (message.includes("Hold Assignment admission"))
+          return new Promise(() => {
+            /* Core control supplies the response. */
+          });
+        assert.match(message, /Agent message delivery is uncertain.*timed out/);
+        return "q";
+      };
+      if (decision === "timeout")
+        fixture.state.onTask = async () => {
+          dispatched.resolve();
+          await ack.promise;
+        };
+
+      const rename = fs.rename.bind(fs);
+      t.mock.method(
+        fs,
+        "rename",
+        async (...args: Parameters<typeof fs.rename>) => {
+          await rename(...args);
+          if (
+            !gateOpened &&
+            path.dirname(String(args[1])) ===
+              path.join(fixture.directory, "recovery") &&
+            String(args[1]).endsWith("-50.json") &&
+            (await fixture.snapshot()).uncertainSubmission
+          ) {
+            gateOpened = true;
+            void testPause(control, "Hold Assignment admission").catch(
+              () => undefined,
+            );
+          }
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const running = fixture.run();
+      try {
+        await blocked.promise;
+        const original = control.pauses[0]!;
+        assert.equal(original.scope.kind, "run");
+        const intent = (await fixture.snapshot()).uncertainSubmission!;
+        assert.match(intent.text, /^Implementation assignment/u);
+        assert.equal(fixture.state.taskCount, 0);
+
+        t.mock.timers.tick(60_001);
+        await setImmediate();
+        assert.deepEqual(control.pauses, [original]);
+        assert.equal(fixture.state.taskCount, 0);
+        assert.deepEqual(
+          (await fixture.snapshot()).uncertainSubmission,
+          intent,
+        );
+        await control.respondToPause(
+          control.runId,
+          original.pauseId,
+          decision === "cancel" ? "cancel" : "retry",
+        );
+
+        if (decision === "timeout") {
+          await dispatched.promise;
+          t.mock.timers.tick(60_000);
+        }
+        const result = await running;
+        const saved = await fixture.snapshot();
+        const pauses = notifications.filter(
+          ({ notification }) => notification.type === "pause",
+        );
+        assert.equal(pauses.length, decision === "timeout" ? 2 : 1);
+        assert.equal(fixture.state.taskCount, decision === "cancel" ? 0 : 1);
+        if (decision === "dispatch") {
+          assert.match(result.summary.tickets![0]!.detail, /CI-ready/u);
+          assert.deepEqual(saved.result, committed());
+          assert.equal(saved.uncertainSubmission, undefined);
+        } else {
+          assert.equal(result.summary.outcome, "cancelled");
+          assert.equal(saved.result, undefined);
+          const pending = saved.uncertainSubmission;
+          assert.ok(pending);
+          assert.deepEqual(pending, { ...intent, error: pending.error });
+          assert.match(
+            pending.error,
+            decision === "timeout"
+              ? /timed out after 60000ms/u
+              : /cancel|abort/iu,
+          );
+        }
+      } finally {
+        ack.resolve();
+        fixture.controller.abort();
+        await running;
+      }
+    },
+  );
+}
 
 await test(
   "an outstanding send is checkpointed before dispatch and restored as uncertainty",

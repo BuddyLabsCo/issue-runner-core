@@ -334,7 +334,8 @@ export class NativeConversation {
         if (sent !== undefined) return sent;
       }
     };
-    const next = this.queue.then(() =>
+    const queued = this.queue;
+    const next = cancellableOperation(() => queued, this.signal).then(() =>
       admitted(shouldSend, async () => {
         const prepared =
           typeof message === "function" ? await message() : message;
@@ -360,21 +361,27 @@ export class NativeConversation {
           : deliver();
       }),
     );
-    this.queue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    const bound = () =>
-      boundedOperation(
-        () => next,
-        "Agent message delivery is uncertain",
-        this.signal,
+    this.queue = queued
+      .then(() => next)
+      .then(
+        () => undefined,
+        () => undefined,
       );
-    // Deferred intent waits for admission and persistence without an I/O deadline.
-    const outcome =
+    // An admitted deferred intent must finish persisting even on cancellation.
+    const waiting =
       typeof message === "function"
-        ? Promise.race([next, deliveryStarted.then(bound)])
-        : bound();
+        ? next
+        : cancellableOperation(() => next, this.signal);
+    const outcome = Promise.race([
+      waiting,
+      deliveryStarted.then(() =>
+        boundedOperation(
+          () => next,
+          "Agent message delivery is uncertain",
+          this.signal,
+        ),
+      ),
+    ]);
     return outcome.catch(async (error: unknown) => {
       expired = true;
       // An acknowledgement already settling in this turn is evidence, even on cancellation.
