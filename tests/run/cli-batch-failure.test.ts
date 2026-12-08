@@ -188,3 +188,96 @@ await test(
     assert.ok(fixture.children.every((ticket) => ticket.state === "open"));
   },
 );
+
+for (const failed of [false, true]) {
+  await test(`a skipped Issue with ${failed ? "a failed sibling" : "no failures"} does not block healthy Batch delivery`, async (t) => {
+    const fixture = await parentDeliveryRun(
+      t,
+      [51, 52, 53, 54].map((number) => child(number)),
+      { ...validConfig, operationRetry: 0 },
+    );
+    const { codeHost, terminalPlugin, operator, adapter } =
+      fixture.dependencies;
+    const notifications = observeNotifications(fixture.dependencies);
+    const closeSession = sessionClosures(adapter);
+    const submit = terminalPlugin.onInput.bind(terminalPlugin);
+    terminalPlugin.onInput = async (tab, text, chord) => {
+      await submit(tab, text, chord);
+      if (
+        failed &&
+        text.startsWith("Implementation assignment\n") &&
+        promptAssignment(text).ticket === 51
+      )
+        closeSession(tab);
+    };
+    const checks = codeHost.checksFor.bind(codeHost);
+    codeHost.checksFor = async (repository, number) => {
+      const pr = (await codeHost.listPullRequests()).find(
+        (pr) => pr.number === number,
+      )!;
+      if (pr.branch.endsWith("/ticket-52"))
+        throw new Error("Issue 52 check lookup failed");
+      return checks(repository, number);
+    };
+    operator.pause = (message) => {
+      assert.match(message, /Issue 52 check lookup failed/u);
+      return Promise.resolve("s");
+    };
+    const host: CodeHost = codeHost;
+    const merge = host.requestSquashMerge.bind(host);
+    const requests: number[] = [];
+    host.requestSquashMerge = (input) => {
+      requests.push(input.pullRequest.number);
+      return merge(input);
+    };
+
+    const result = await fixture.run();
+
+    assert.equal(result.summary.outcome, failed ? "failed" : "incomplete");
+    assert.equal(result.exitCode, 1);
+    const prs = await codeHost.listPullRequests();
+    const expectedRequests: number[] = [];
+    for (const ticket of fixture.children.slice(0, 3)) {
+      const healthy = ticket.number !== 52 && !(failed && ticket.number === 51);
+      const saved = await implementationProgress(
+        fixture.directory,
+        ticket.number,
+      );
+      const pr = prs.find((pr) => pr.branch === saved.branch);
+      assert.equal(ticket.state, healthy ? "closed" : "open");
+      assert.equal(ticket.stateReason, healthy ? "completed" : null);
+      if (healthy) {
+        expectedRequests.push(pr!.number);
+        assert.equal(pr?.state, "merged");
+        assert.equal(saved.publication?.phase, "delivered");
+        assert.equal(saved.publication?.closure?.stateReason, "completed");
+      } else {
+        assert.equal(pr?.state, ticket.number === 52 ? "open" : undefined);
+        assert.ok(fs.existsSync(saved.worktree));
+        assert.equal(saved.cleanup, undefined);
+        assert.ok(
+          result.summary.retainedEvidence?.some(
+            (entry) =>
+              entry.ticket === ticket.number &&
+              entry.worktrees.includes(saved.worktree),
+          ),
+        );
+      }
+    }
+    assert.deepEqual(
+      requests,
+      expectedRequests.sort((a, b) => a - b),
+    );
+    assert.equal(fixture.parent.state, "open");
+    assert.deepEqual(fixture.children[3]!.assignees, []);
+    assert.deepEqual(fixture.children[3]!.labels, ["ready-for-agent"]);
+    assert.ok(!fixture.writes.some((write) => write.endsWith(":54")));
+    assert.ok(
+      !notifications.some(
+        ({ notification }) =>
+          notification.type === "process" &&
+          notification.event === "batch_completed",
+      ),
+    );
+  });
+}

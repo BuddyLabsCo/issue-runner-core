@@ -19,7 +19,7 @@ import {
   implementationProgress,
   publish,
 } from "../support/implementation-run.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import { child, parentDeliveryRun } from "../support/parent-run.ts";
 
 for (const kind of ["ci", "conflict"] as const) {
   await test(`missing active ${kind} repair Worktree fails recovery before native dispatch`, async (t) => {
@@ -167,7 +167,7 @@ await test(
   { timeout: 10_000 },
   async (t) => {
     const children = [child(51), child(52)];
-    const fixture = await parentRun(t, children, {
+    const fixture = await parentDeliveryRun(t, children, {
       ...validConfig,
       maxBatchSize: 2,
     });
@@ -268,9 +268,15 @@ await test(
     assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
     assert.equal(pauses, 1);
     assert.match(result.summary.tickets![0]!.detail, /skipped Issue #51/u);
-    assert.match(
-      result.summary.tickets!.find((ticket) => ticket.ticket === 52)!.detail,
-      /CI-ready/u,
+    assert.equal(
+      result.summary.tickets!.find((ticket) => ticket.ticket === 52)!.status,
+      "completed",
+    );
+    assert.deepEqual(fixture.closures, [52]);
+    assert.deepEqual([...fixture.merged], [82]);
+    assert.equal(
+      (await implementationProgress(fixture.directory, 52)).publication?.phase,
+      "delivered",
     );
     assert.deepEqual(fixture.dispatched.sort(), [51, 52]);
     const saved = await implementationProgress(fixture.directory, 51);

@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { deferred, implementationRun } from "../support/implementation-run.ts";
-import { child, parentRun } from "../support/parent-run.ts";
+import { child, parentDeliveryRun } from "../support/parent-run.ts";
 import { validConfig } from "../support/cli-project.ts";
 import { testViewer } from "../support/cli-dependencies.ts";
 
@@ -353,7 +353,7 @@ await test("failed tab creation pauses before an explicitly authorized new resou
 });
 
 await test("skipping a non-Agent Issue failure retains its Reservation and lets its sibling finish", async (t) => {
-  const fixture = await parentRun(t, [child(51), child(52)], {
+  const fixture = await parentDeliveryRun(t, [child(51), child(52)], {
     ...validConfig,
     operationRetry: 0,
   });
@@ -375,6 +375,10 @@ await test("skipping a non-Agent Issue failure retains its Reservation and lets 
   assert.equal(result.summary.outcome, "incomplete", JSON.stringify(result));
   assert.equal(pauses, 1);
   assert.deepEqual(fixture.dispatched, [52]);
+  assert.deepEqual(fixture.closures, [52]);
+  assert.deepEqual([...fixture.merged], [81]);
+  assert.equal(fixture.children[0]!.state, "open");
+  assert.equal(fixture.children[1]!.stateReason, "completed");
   assert.ok(fixture.writes.includes("label:51"));
   assert.match(
     result.summary.tickets![0]!.detail,
