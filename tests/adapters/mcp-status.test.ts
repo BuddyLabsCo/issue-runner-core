@@ -97,17 +97,18 @@ for (const scenario of [
           cwd: home,
         }),
       );
-      const until = async <T>(check: () => T | Promise<T>) => {
-        for (let i = 0; i < 200; i++) {
+      const until = async <T>(check: () => T | Promise<T>, attempts = 200) => {
+        for (let i = 0; i < attempts; i++) {
           const result = await check();
           if (result) return result;
           await delay(50);
         }
         assert.fail(output);
       };
-      const waitForOutput = (marker: string) =>
-        until(() => output.includes(marker));
       let runId: string | undefined;
+      // Windows registration can perform two consecutive 10s PowerShell checks.
+      const waitForOutput = (marker: string) =>
+        until(() => output.includes(marker), runId ? 200 : 600);
       const read = async () => {
         if (!runId) {
           const list = await client.callTool({

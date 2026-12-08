@@ -110,14 +110,16 @@ await test(
     const waitForOutput = async (
       launch: (typeof launches)[number],
       marker: string,
+      attempts = 100,
     ) => {
-      for (let i = 0; i < 100 && !launch.output().includes(marker); i++)
+      for (let i = 0; i < attempts && !launch.output().includes(marker); i++)
         await delay(50);
       assert.ok(launch.output().includes(marker), launch.output());
     };
+    // Windows registration can perform two consecutive 10s PowerShell checks.
     await Promise.all([
-      waitForOutput(launches[0]!, "Audit write failed"),
-      waitForOutput(launches[1]!, "Issue unavailable"),
+      waitForOutput(launches[0]!, "Audit write failed", 600),
+      waitForOutput(launches[1]!, "Issue unavailable", 600),
     ]);
     const publicResults: string[] = [];
     const list = async () => {
