@@ -24,6 +24,7 @@ export function assignmentSubmission(input: {
   scope: (assignmentId: string) => WorkScope;
   submit: (action: () => Promise<void>) => Promise<void>;
   recheck: () => Promise<boolean>;
+  prepareObservation?: () => Promise<boolean>;
   prepareRetry: () => Promise<boolean>;
   prepareAttempt?: () => void;
   afterIntent?: () => Promise<void>;
@@ -84,6 +85,15 @@ export function assignmentSubmission(input: {
       if (!uncertain) throw error;
     }
   };
+  const restoreObservation = async (file: string) => {
+    conversation.restoreAssignment(file);
+    if (!(await (input.prepareObservation ?? input.prepareRetry)()))
+      throw new Error(
+        "unable to recover: missing exact native Session for confirmed delivery",
+      );
+    // Native identity verification may have temporarily observed a Probe.
+    conversation.restoreAssignment(file);
+  };
   const resolve = async () => {
     while (state.uncertainSubmission) {
       input.decisionSignal?.throwIfAborted();
@@ -109,9 +119,11 @@ export function assignmentSubmission(input: {
       if (response === "q" || response === null)
         throw new OperatorCancelled("operator cancelled");
       if (response !== "c" && response !== "r") continue;
-      if ((await input.recheck()) || response === "c") {
+      const accepted = await input.recheck();
+      if (accepted || response === "c") {
         delete state.uncertainSubmission;
         await persist();
+        if (!accepted) await restoreObservation(pending.handoffPath);
         return;
       }
       if (!(await input.prepareRetry())) {

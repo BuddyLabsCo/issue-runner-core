@@ -142,7 +142,7 @@ export async function reopenPrimaryTab(
         throw new Error("Native conversation identity changed");
       const verify = (ref: unknown) =>
         verifyNativeIdentity(ref, saved.sessionid, progress, context.runId);
-      const open = async () => {
+      const open = async (observeProbe = false) => {
         if (opened) return undefined;
         const identity = await conversation.open(
           {
@@ -154,7 +154,7 @@ export async function reopenPrimaryTab(
         );
         opened = true;
         if (identity !== undefined) verify(identity);
-        else
+        if (identity === undefined || observeProbe)
           await conversation.observe((error) =>
             context.operator.write(
               `Manual Session subscription retained: ${String(error)}`,
@@ -191,7 +191,7 @@ export async function reopenPrimaryTab(
             }),
             validateIdentity: verify,
             prepareRetry: async () => {
-              await open();
+              await open(true);
               return true;
             },
             next: (assignmentId, previous) => {

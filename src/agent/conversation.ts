@@ -396,6 +396,12 @@ export class NativeConversation {
     return ready;
   }
 
+  restoreAssignment(file: string) {
+    if (this.activeHandoff === file) return;
+    this.settleAssignment();
+    this.activeHandoff = file;
+  }
+
   settleAssignment() {
     this.ready = false;
     delete this.activeHandoff;

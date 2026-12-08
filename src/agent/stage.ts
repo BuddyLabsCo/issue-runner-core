@@ -342,6 +342,10 @@ export async function runIssueStage<R extends ExecutionResult | ReviewResult>(
       scope: submissionScope,
       submit,
       recheck: recheckBusiness,
+      prepareObservation: async () => {
+        await open(recheckBusiness);
+        return true;
+      },
       prepareAttempt: () => {
         delete stage.pendingPrompt;
       },
