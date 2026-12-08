@@ -116,6 +116,7 @@ function parseBatch(
     saved.target_branch !== expected.targetBranch ||
     !nonempty(saved.ownership_id) ||
     (saved.completed !== undefined && typeof saved.completed !== "boolean") ||
+    (saved.deliveredWork !== undefined && saved.deliveredWork !== true) ||
     (saved.documentation !== undefined &&
       (typeof saved.documentation !== "string" ||
         !/^[0-9a-f-]{36}$/u.test(saved.documentation))) ||
@@ -201,10 +202,11 @@ export async function selectIssueBatch(
 ): Promise<{
   batch: number[];
   completedCheckpoint: boolean;
+  deliveredWork: boolean;
   ownershipId: string;
   documentation?: string;
   scheduleDocumentation: () => Promise<string>;
-  complete: () => Promise<void>;
+  complete: (delivered: boolean) => Promise<void>;
 }> {
   const { loaded, context, read } = input;
   const config = loaded.config;
@@ -244,6 +246,11 @@ export async function selectIssueBatch(
         : context.ownershipId,
     ...ownership,
     tickets: batch,
+    // Carry verified delivery across later Batches, including all-no-work Batches.
+    ...(recorded?.deliveredWork ||
+    (recorded?.completed && recorded.documentation)
+      ? { deliveredWork: true }
+      : {}),
     ...(recorded && !recorded.completed && recorded.documentation
       ? { documentation: recorded.documentation }
       : {}),
@@ -258,23 +265,27 @@ export async function selectIssueBatch(
   return {
     batch,
     completedCheckpoint: recorded?.completed === true,
+    deliveredWork: progress.deliveredWork === true,
     ownershipId: progress.ownership_id,
     ...(progress.documentation
       ? { documentation: progress.documentation }
       : {}),
     scheduleDocumentation: async () => {
+      progress.deliveredWork = true;
       progress.documentation ??= randomUUID();
       await read("schedule_batch_documentation", batchFile, () =>
         saveProgress(batchFile, progress),
       );
       return progress.documentation;
     },
-    complete: () =>
-      read(
+    complete: (delivered) => {
+      if (delivered) progress.deliveredWork = true;
+      return read(
         "complete_batch_checkpoint",
         batchFile,
         () => saveProgress(batchFile, { ...progress, completed: true }),
         { gateExemption: "persistence" },
-      ),
+      );
+    },
   };
 }

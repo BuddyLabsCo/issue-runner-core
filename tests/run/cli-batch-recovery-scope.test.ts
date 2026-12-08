@@ -122,6 +122,15 @@ await test("a live old-format Batch checkpoint fails closed and is retained", as
   assert.equal(await readFile(batchFile, "utf8"), old);
 });
 
+async function readBatchCheckpoint(recovery: string): Promise<BatchProgress> {
+  const file = (await readdir(recovery)).find((name) =>
+    name.endsWith("-batch.json"),
+  )!;
+  return JSON.parse(
+    await readFile(path.join(recovery, file), "utf8"),
+  ) as BatchProgress;
+}
+
 await test("a matching rerun continues after a completed Batch checkpoint without replaying delivery", async (t) => {
   const tickets = [child(51), child(52), child(53)];
   const fixture = await parentDeliveryRun(t, tickets, {
@@ -134,13 +143,8 @@ await test("a matching rerun continues after a completed Batch checkpoint withou
   const recovery = path.join(fixture.directory, "recovery");
   tracker.getTicket = async (repository, number) => {
     if (number === 51 && tickets[0]!.state === "closed") {
-      const file = (await readdir(recovery)).find((name) =>
-        name.endsWith("-batch.json"),
-      )!;
-      const checkpoint = JSON.parse(
-        await readFile(path.join(recovery, file), "utf8"),
-      ) as BatchProgress;
-      if (checkpoint.completed) fixture.controller.abort();
+      if ((await readBatchCheckpoint(recovery)).completed)
+        fixture.controller.abort();
     }
     return getTicket(repository, number);
   };
@@ -149,12 +153,7 @@ await test("a matching rerun continues after a completed Batch checkpoint withou
   assert.deepEqual(fixture.closures, [51]);
   assert.deepEqual(fixture.dispatched, [51]);
   const original = await implementationProgress(fixture.directory, 51);
-  const file = (await readdir(recovery)).find((name) =>
-    name.endsWith("-batch.json"),
-  )!;
-  const checkpoint = JSON.parse(
-    await readFile(path.join(recovery, file), "utf8"),
-  ) as BatchProgress;
+  const checkpoint = await readBatchCheckpoint(recovery);
   assert.equal(checkpoint.completed, true);
   assert.deepEqual(checkpoint.tickets, [51]);
   tracker.getTicket = getTicket;
@@ -172,4 +171,106 @@ await test("a matching rerun continues after a completed Batch checkpoint withou
     await implementationProgress(fixture.directory, 51),
     original,
   );
+});
+
+await test("an Issue List closing externally before Reservation reports no_work, including on rerun", async (t) => {
+  const ticket = child(51);
+  const fixture = await parentRun(t, [ticket], {
+    ...validConfig,
+    issueList: [51],
+  });
+  const tracker = fixture.dependencies.tracker;
+  const start = tracker.readIssueStart.bind(tracker);
+  tracker.readIssueStart = async (...args) => {
+    ticket.state = "closed";
+    ticket.stateReason = "not_planned";
+    return start(...args);
+  };
+
+  const result = await fixture.run(["--issue"]);
+
+  assert.equal(result.summary.outcome, "no_work");
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.summary.tickets?.[0]?.status, "no_work");
+  assert.deepEqual(fixture.dispatched, []);
+  assert.deepEqual(fixture.writes, []);
+  assert.equal((await fixture.run(["--issue"])).summary.outcome, "no_work");
+});
+
+for (const cancelled of [51, 52]) {
+  await test(`an Issue List credits verified delivery when Issue ${cancelled} resolves without work`, async (t) => {
+    const tickets = [child(51), child(52)];
+    const fixture = await parentDeliveryRun(t, tickets, {
+      ...validConfig,
+      issueList: [51, 52],
+      maxBatchSize: 1,
+    });
+    const tracker = fixture.dependencies.tracker;
+    const start = tracker.readIssueStart.bind(tracker);
+    tracker.readIssueStart = async (...args) => {
+      if (args[1] === cancelled) {
+        const ticket = tickets.find(({ number }) => number === cancelled)!;
+        ticket.state = "closed";
+        ticket.stateReason = "not_planned";
+      }
+      return start(...args);
+    };
+
+    const result = await fixture.run(["--issue"]);
+
+    assert.equal(result.summary.outcome, "succeeded", JSON.stringify(result));
+    assert.equal(result.exitCode, 0);
+    const delivered = cancelled === 51 ? 52 : 51;
+    assert.deepEqual(fixture.closures, [delivered]);
+    assert.deepEqual(fixture.dispatched, [delivered]);
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(
+      result.summary.tickets?.find(({ ticket }) => ticket === cancelled)
+        ?.status,
+      "no_work",
+    );
+  });
+}
+
+await test("recovery credits earlier verified delivery after interruption following a no-work Batch", async (t) => {
+  const tickets = [child(51), child(52)];
+  const fixture = await parentDeliveryRun(t, tickets, {
+    ...validConfig,
+    issueList: [51, 52],
+    maxBatchSize: 1,
+  });
+  const tracker = fixture.dependencies.tracker;
+  const start = tracker.readIssueStart.bind(tracker);
+  tracker.readIssueStart = async (...args) => {
+    if (args[1] === 52) {
+      tickets[1]!.state = "closed";
+      tickets[1]!.stateReason = "not_planned";
+    }
+    return start(...args);
+  };
+  const getTicket = tracker.getTicket.bind(tracker);
+  const recovery = path.join(fixture.directory, "recovery");
+  tracker.getTicket = async (repository, number) => {
+    if (number === 51 && tickets[1]!.state === "closed") {
+      const checkpoint = await readBatchCheckpoint(recovery);
+      if (checkpoint.completed && checkpoint.tickets.includes(52))
+        fixture.controller.abort();
+    }
+    return getTicket(repository, number);
+  };
+
+  assert.equal((await fixture.run(["--issue"])).summary.outcome, "cancelled");
+  assert.deepEqual(fixture.dispatched, [51]);
+  assert.deepEqual(fixture.closures, [51]);
+  tracker.getTicket = getTicket;
+  fixture.dependencies.signal = new AbortController().signal;
+
+  const result = await fixture.run(["--issue"]);
+
+  assert.equal(result.summary.outcome, "succeeded");
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(fixture.dispatched, [51]);
+  assert.deepEqual(fixture.closures, [51]);
+  assert.equal(fixture.requests.length, 1);
+  assert.deepEqual(fixture.writes, ["label:51", "assignee:51"]);
 });

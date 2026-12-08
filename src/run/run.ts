@@ -465,28 +465,26 @@ async function executeProject(
   }
   if (options.issueTicket !== undefined)
     return batch([await readTicket(options.issueTicket)]);
-  return runIssueList(
-    loaded.config.issueList,
-    readTicket,
-    batch,
-    pending.batch.length > 0 || pending.completedCheckpoint,
-  );
+  return runIssueList(loaded.config.issueList, readTicket, batch, selectBatch);
 }
 
 async function runIssueList(
   numbers: number[],
   readTicket: (number: number) => Promise<Ticket>,
-  batch: (tickets: Ticket[]) => Promise<RunSummary>,
-  completedBatch: boolean,
+  batch: (
+    tickets: Ticket[],
+    selection: Awaited<ReturnType<typeof selectIssueBatch>>,
+  ) => Promise<RunSummary>,
+  selectBatch: (tickets: Ticket[]) => ReturnType<typeof selectIssueBatch>,
 ): Promise<RunSummary> {
   while (true) {
     const tickets: Ticket[] = [];
     for (const number of numbers) tickets.push(await readTicket(number));
-    const result = await batch(tickets);
+    const selection = await selectBatch(tickets);
+    const result = await batch(tickets, selection);
     if (result.outcome !== "succeeded")
-      return completedBatch && result.outcome === "no_work"
+      return selection.deliveredWork && result.outcome === "no_work"
         ? { ...result, outcome: "succeeded" }
         : result;
-    completedBatch = true;
   }
 }
