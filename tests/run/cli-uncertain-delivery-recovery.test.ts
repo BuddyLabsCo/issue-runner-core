@@ -8,9 +8,11 @@ import {
   implementationRun,
   publish,
 } from "../support/implementation-run.ts";
+import { promptAssignment } from "../support/prompt-assignment.ts";
 
 for (const scenario of [
   "ready",
+  "probe-ready",
   "no-events",
   "resume-failure",
   "wrong-identity",
@@ -24,6 +26,8 @@ for (const scenario of [
       const originalHandle = {};
       const resumedHandle = {};
       const messages: AgentMessage[] = [];
+      const probes: AgentMessage[] = [];
+      let onResumedEvent: ((event: AgentEvent) => void) | undefined;
       let resumes = 0;
       let subscribed = false;
       const priorBudget =
@@ -52,8 +56,14 @@ for (const scenario of [
               throw new Error("native context unavailable");
             return {
               handle: resumedHandle,
-              nativeSessionReference:
-                scenario === "wrong-identity" ? "other-native" : reference,
+              ...(scenario === "probe-ready"
+                ? {}
+                : {
+                    nativeSessionReference:
+                      scenario === "wrong-identity"
+                        ? "other-native"
+                        : reference,
+                  }),
             };
           },
           ...(scenario !== "no-events"
@@ -64,6 +74,7 @@ for (const scenario of [
                 ) {
                   if (handle === resumedHandle) {
                     subscribed = true;
+                    onResumedEvent = callback;
                     callback({ type: "input_ready" });
                   }
                   return async () => {
@@ -75,6 +86,23 @@ for (const scenario of [
           async sendMessage(handle, message) {
             if (handle !== originalHandle && handle !== resumedHandle)
               return base.sendMessage(handle, message);
+            if (message.text.startsWith("Session Probe\n")) {
+              assert.equal(scenario, "probe-ready");
+              assert.equal(handle, resumedHandle);
+              assert.equal(subscribed, true);
+              probes.push(message);
+              const saved = await fixture.snapshot();
+              assert.equal(saved.budget, undefined);
+              assert.equal(saved.uncertainSubmission, undefined);
+              assert.equal(message.assignmentId, saved.probe!.assignmentId);
+              assert.equal(
+                promptAssignment(message.text).path,
+                saved.probe!.path,
+              );
+              await publish(saved.probe!.path, { sessionid: reference });
+              onResumedEvent!({ type: "input_ready" });
+              return;
+            }
             messages.push(message);
             if (handle === originalHandle) {
               if (scenario === "no-events" && messages.length === 1) {
@@ -158,7 +186,17 @@ for (const scenario of [
       assert.equal(after.assignmentId, saved.assignmentId);
       assert.deepEqual(after.invocation, saved.invocation);
       assert.equal(after.uncertainSubmission, undefined);
-      if (scenario === "ready" || scenario === "no-events") {
+      assert.equal(probes.length, scenario === "probe-ready" ? 1 : 0);
+      if (scenario === "probe-ready") {
+        assert.equal(after.probe!.completed, true);
+        assert.equal(after.probe!.budget, undefined);
+        assert.notEqual(probes[0]!.assignmentId, saved.assignmentId);
+      }
+      if (
+        scenario === "ready" ||
+        scenario === "probe-ready" ||
+        scenario === "no-events"
+      ) {
         assert.match(result.summary.tickets![0]!.detail, /CI-ready/u);
         assert.equal(interventions, 0);
         assert.equal(messages.length, 2);
