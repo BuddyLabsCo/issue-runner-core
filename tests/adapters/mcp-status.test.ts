@@ -97,14 +97,16 @@ for (const scenario of [
           cwd: home,
         }),
       );
-      const until = async (check: () => Promise<RunStatus | undefined>) => {
+      const until = async <T>(check: () => T | Promise<T>) => {
         for (let i = 0; i < 200; i++) {
-          const status = await check();
-          if (status) return status;
+          const result = await check();
+          if (result) return result;
           await delay(50);
         }
         assert.fail(output);
       };
+      const waitForOutput = (marker: string) =>
+        until(() => output.includes(marker));
       let runId: string | undefined;
       const read = async () => {
         if (!runId) {
@@ -134,13 +136,20 @@ for (const scenario of [
       const errorCode = (result: Awaited<ReturnType<typeof respond>>) =>
         (result.structuredContent as ErrorDetail | undefined)?.code;
       if (scenario === "cancelled" || scenario === "race") {
+        await waitForOutput("Issue inspection unavailable");
         const local = await until(async () => {
           const status = await read();
           return status?.pauses.length === 1 ? status : undefined;
         });
         assert.equal(local.state, "running");
         assert.equal(local.pauses[0]?.scope.kind, "issue");
+        const count = (operation: string) => output.split(operation).length - 1;
+        const queuedAttempt =
+          scenario === "cancelled"
+            ? "Fetch attempt"
+            : "Issue 52 inspection attempt";
         await release("release-fetch");
+        await waitForOutput(queuedAttempt);
         const queued = await until(async () => {
           const status = await read();
           return status?.pauses.length === 2 ? status : undefined;
@@ -162,6 +171,7 @@ for (const scenario of [
           (await respond(waiting!.pauseId, "retry")).content,
           [],
         );
+        await until(() => count(queuedAttempt) >= 2);
         const retried = await until(async () => {
           const status = await read();
           return status?.pauses.length === 2 &&
@@ -170,20 +180,13 @@ for (const scenario of [
             : undefined;
         });
         assert.equal(retried.pauses[0]?.pauseId, active.pauseId);
-        const count = (operation: string) => output.split(operation).length - 1;
-        const queuedAttempt =
-          scenario === "cancelled"
-            ? "Fetch attempt"
-            : "Issue 52 inspection attempt";
         assert.equal(count(queuedAttempt), 2);
         assert.equal(count("Issue 51 inspection attempt"), 1);
         assert.ok(active.allowedActions.includes("retry"));
         assert.ok(active.allowedActions.includes("skip"));
         assert.ok(retried.pauses[1]!.allowedActions.includes("retry"));
         child.stdin.write(scenario === "race" ? "s\n" : "\n");
-        await until(async () =>
-          output.includes("Old CLI answer captured") ? read() : undefined,
-        );
+        await waitForOutput("Old CLI answer captured");
 
         const competing = respond(
           active.pauseId,
@@ -196,11 +199,13 @@ for (const scenario of [
         if (result.isError) assert.equal(errorCode(result), "PAUSE_NOT_FOUND");
         else assert.deepEqual(result.content, []);
         const retryWon = scenario === "race" && !result.isError;
+        await waitForOutput("Promoted CLI prompt opened");
+        if (retryWon)
+          await until(() => count("Issue 51 inspection attempt") >= 2);
         const promoted = await until(async () => {
           const status = await read();
           if (
             !status ||
-            !output.includes("Promoted CLI prompt opened") ||
             status.pauses[0]?.pauseId !== retried.pauses[1]!.pauseId
           )
             return;
@@ -223,9 +228,7 @@ for (const scenario of [
             : undefined;
         });
         if (scenario === "cancelled") await release("release-cli-answer");
-        await until(async () =>
-          output.includes("Old CLI answer released") ? read() : undefined,
-        );
+        await waitForOutput("Old CLI answer released");
         const late = await respond(active.pauseId, "retry");
         assert.equal(errorCode(late), "PAUSE_NOT_FOUND");
         assert.deepEqual(await read(), promoted);
@@ -234,12 +237,10 @@ for (const scenario of [
         const accepted = await end();
         assert.deepEqual(accepted.content, []);
         assert.equal(accepted.structuredContent, undefined);
+        await waitForOutput("Adapter disposal started");
         const cancelling = await until(async () => {
           const status = await read();
-          return status?.state === "cancelling" &&
-            output.includes("Adapter disposal started")
-            ? status
-            : undefined;
+          return status?.state === "cancelling" ? status : undefined;
         });
         assert.deepEqual(cancelling.pauses, []);
         const rejected = await respond(queued.pauses[0].pauseId, "retry");
@@ -253,6 +254,7 @@ for (const scenario of [
         return;
       }
       if (scenario === "success") {
+        await waitForOutput("Initial discovery waiting");
         const initial = await until(async () => {
           const status = await read();
           return status?.issues.some(
@@ -268,8 +270,9 @@ for (const scenario of [
         );
         await release("release-discovery");
       }
-      const activeIssue = (number: number) =>
-        until(async () => {
+      const activeIssue = async (number: number) => {
+        await waitForOutput(`Issue #${number} implement sessionid=`);
+        return until(async () => {
           const status = await read();
           return status?.issues.some(
             ({ issue, phase }) =>
@@ -281,6 +284,7 @@ for (const scenario of [
             ? status
             : undefined;
         });
+      };
       const active = await activeIssue(51);
       const first = active.issues.find(
         ({ issue }) => issue.issueNumber === 51,
@@ -309,9 +313,8 @@ for (const scenario of [
         assert.equal(active.issues.length, scenario === "interrupted" ? 2 : 1);
       await release("release-agent-51");
       if (scenario === "final-audit") {
-        const appending = await until(async () =>
-          output.includes("Final audit append started") ? read() : undefined,
-        );
+        await waitForOutput("Final audit append started");
+        const appending = await until(read);
         assert.equal(appending.state, "running");
         const delivered = appending.issues[0]!;
         assert.equal(delivered.outcome, "completed");
@@ -322,9 +325,8 @@ for (const scenario of [
         const cancelling = await read();
         assert.equal(cancelling?.state, "cancelling");
         await release("release-final-audit");
-        const disposing = await until(async () =>
-          output.includes("Adapter disposal started") ? read() : undefined,
-        );
+        await waitForOutput("Adapter disposal started");
+        const disposing = await until(read);
         assert.equal(disposing.state, "cancelling");
         assert.deepEqual(disposing.issues[0], delivered);
         assert.match(output, /Run cancelled\./u);
@@ -352,12 +354,10 @@ for (const scenario of [
         )!;
         const accepted = await end();
         assert.deepEqual(accepted.content, []);
+        await waitForOutput("Adapter disposal started");
         const cancelling = await until(async () => {
           const status = await read();
-          return status?.state === "cancelling" &&
-            output.includes("Adapter disposal started")
-            ? status
-            : undefined;
+          return status?.state === "cancelling" ? status : undefined;
         });
         assert.deepEqual(
           cancelling.issues.find(({ issue }) => issue.issueNumber === 51),
@@ -386,21 +386,18 @@ for (const scenario of [
         await release("release-agent-53");
       }
       if (scenario === "success" || scenario === "failed") {
-        const cleaning = await until(async () =>
-          output.includes("Final Session cleanup started") ? read() : undefined,
-        );
+        await waitForOutput("Final Session cleanup started");
+        const cleaning = await until(read);
         assert.notEqual(cleaning.state, "completed");
         assert.doesNotMatch(output, /Press any key to exit/u);
         await release(
           scenario === "success" ? "release-close-53" : "release-close-51",
         );
       }
+      await waitForOutput("Press any key to exit");
       const final = await until(async () => {
         const status = await read();
-        return status?.state === "completed" &&
-          output.includes("Press any key to exit")
-          ? status
-          : undefined;
+        return status?.state === "completed" ? status : undefined;
       });
       assert.equal(
         final.outcome,
