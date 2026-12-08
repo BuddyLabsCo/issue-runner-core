@@ -25,11 +25,13 @@ flowchart TD
         R44 -- Passed --> PR44["Publish PR"] --> C44["Wait for checks"]
         C44 -- Failed --> CI44["AI: repair CI"] --> C44
     end
-    C43 & C44 -- Ready --> G["Wait until every Batch PR is ready"]
-    G --> M["Integrate PRs serially"]
+    C43 & C44 --> G["Wait for all Batch preparation attempts to settle"]
+    G --> M["Integrate eligible PRs serially"]
     M -- Conflict --> MC["AI: repair conflict"] --> M
     M -- Merged --> T["Confirm Issue closure; clean successful resources"]
-    T --> D["Create Maintenance Ticket triggered by #44"]
+    T --> B{"All Batch members resolved?"}
+    B -- No --> S["Stop Run; retain unresolved work"]
+    B -- Yes --> D["Create Maintenance Ticket triggered by #44"]
     D --> U["AI: update documentation"] --> Q{"Documentation changed?"}
     Q -- Yes --> DP["Publish documentation PR"] --> DC["Wait for checks"]
     DC -- Failed --> DCI["AI: repair CI"] --> DC
@@ -49,6 +51,8 @@ flowchart TD
     end
     T45 --> F["Rescan children; close Parent #42"]
 ```
+
+Failed or incomplete Issues block Batch completion and later Batches, not eligible sibling integrations.
 
 Review can be disabled. An ordinary Issue with no changes receives no delivery credit; verified documentation with no changes closes its Maintenance Ticket without a PR. Unfinished work retains its resources.
 

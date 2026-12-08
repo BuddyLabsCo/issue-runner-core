@@ -171,6 +171,7 @@ export function parentDeliveryDependencies(
 ) {
   const parent = child(48);
   const closures: number[] = [];
+  const requests: number[] = [];
   const merged = new Set<number>();
   fixture.dependencies.tracker.getParent = async () => structuredClone(parent);
   fixture.dependencies.tracker.closeTicket = async (_repository, number) => {
@@ -206,9 +207,10 @@ export function parentDeliveryDependencies(
     async requestSquashMerge(
       input: Parameters<CodeHost["requestSquashMerge"]>[0],
     ) {
+      requests.push(input.pullRequest.number);
       merged.add(input.pullRequest.number);
       return { outcome: "accepted" };
     },
   });
-  return { ...fixture, parent, children, closures, merged };
+  return { ...fixture, parent, children, closures, merged, requests };
 }

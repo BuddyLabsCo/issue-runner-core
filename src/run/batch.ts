@@ -49,7 +49,6 @@ export async function runBatch(
   let needsDocumentation = false;
   const integrations: Parameters<typeof integrateBatch>[0]["ready"] = new Map();
   let delivered: number[] = [];
-  let resolved: boolean;
   const attempt = async (
     number: number,
     action: () => Promise<RunSummary>,
@@ -110,23 +109,24 @@ export async function runBatch(
     const failures = results.filter((result) => result.outcome === "failed");
     if (failures.length)
       throw new Error(failures.map((result) => result.failure).join("\n"));
-    resolved = results.every(
+    const resolved = results.every(
       (result) =>
         result.outcome === "succeeded" || result.outcome === "no_work",
     );
+    if (!resolved) return summary;
     delivered = selection.batch.filter(
       (_number, index) => results[index]!.outcome === "succeeded",
     );
-    if (resolved && delivered.length)
+    if (delivered.length)
       context.batchCompleted?.(delivered, "Batch completed");
-    if (resolved && needsDocumentation) {
+    if (needsDocumentation) {
       const maintenance = await document(
         await selection.scheduleDocumentation(),
         selection.ownershipId,
       );
       if (maintenance.outcome !== "succeeded") return summary;
     }
-    if (selection.batch.length > 0 && resolved) await selection.complete();
+    if (selection.batch.length > 0) await selection.complete();
   } catch (error) {
     await Promise.allSettled(attempts);
     throw error;
@@ -139,9 +139,7 @@ export async function runBatch(
         delivered.length === 0 &&
         tickets.every((ticket) => ticket.state === "closed"))
         ? "no_work"
-        : (options.selector === "parent" &&
-              selection.batch.length > 0 &&
-              resolved) ||
+        : (options.selector === "parent" && selection.batch.length > 0) ||
             (options.selector === "issue" &&
               tickets.every(
                 (ticket) =>

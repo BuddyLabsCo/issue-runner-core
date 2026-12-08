@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import type { CodeHost } from "../../src/run/contracts.ts";
+import type { BatchProgress } from "../../src/recovery.ts";
 import {
   observeNotifications,
   sessionClosures,
@@ -223,13 +225,6 @@ for (const failed of [false, true]) {
       assert.match(message, /Issue 52 check lookup failed/u);
       return Promise.resolve("s");
     };
-    const host: CodeHost = codeHost;
-    const merge = host.requestSquashMerge.bind(host);
-    const requests: number[] = [];
-    host.requestSquashMerge = (input) => {
-      requests.push(input.pullRequest.number);
-      return merge(input);
-    };
 
     const result = await fixture.run();
 
@@ -244,6 +239,15 @@ for (const failed of [false, true]) {
         ticket.number,
       );
       const pr = prs.find((pr) => pr.branch === saved.branch);
+      const report = result.summary.tickets!.find(
+        (report) => report.ticket === ticket.number,
+      )!;
+      assert.equal(
+        report.status,
+        healthy ? "completed" : ticket.number === 52 ? "incomplete" : "failed",
+      );
+      if (ticket.number === 52)
+        assert.match(report.detail, /skipped Issue #52/u);
       assert.equal(ticket.state, healthy ? "closed" : "open");
       assert.equal(ticket.stateReason, healthy ? "completed" : null);
       if (healthy) {
@@ -265,7 +269,7 @@ for (const failed of [false, true]) {
       }
     }
     assert.deepEqual(
-      requests,
+      fixture.requests,
       expectedRequests.sort((a, b) => a - b),
     );
     assert.equal(fixture.parent.state, "open");
@@ -280,4 +284,130 @@ for (const failed of [false, true]) {
       ),
     );
   });
+}
+
+for (const { pending, later } of [
+  { pending: true, later: false },
+  { pending: true, later: true },
+  { pending: false, later: true },
+]) {
+  await test(
+    `Issue List recovery remains incomplete when closed delivery revalidation is skipped and its sibling is ${pending ? "pending" : "cancelled"}${later ? " before a later Batch" : ""}`,
+    { timeout: 10_000 },
+    async (t) => {
+      const tickets = [child(51), child(52), child(53)];
+      const fixture = await parentDeliveryRun(t, tickets, {
+        ...validConfig,
+        issueList: later ? [51, 52, 53] : [51, 52],
+        maxBatchSize: 2,
+        operationRetry: 0,
+      });
+      const { codeHost, operator } = fixture.dependencies;
+      const notifications = observeNotifications(fixture.dependencies);
+      const firstCreated = deferred<void>();
+      t.after(() => firstCreated.resolve());
+      const create = codeHost.createPullRequest.bind(codeHost);
+      codeHost.createPullRequest = async (input) => {
+        if (input.branch.endsWith("/ticket-52")) await firstCreated.promise;
+        const pr = await create(input);
+        if (input.branch.endsWith("/ticket-51")) firstCreated.resolve();
+        return pr;
+      };
+      let recovering = false;
+      let revalidationPauses = 0;
+      const checks = codeHost.checksFor.bind(codeHost);
+      codeHost.checksFor = async (repository, number) => {
+        if (!recovering && number === 82)
+          throw new Error("Issue 52 checks unavailable");
+        return checks(repository, number);
+      };
+      const observe = codeHost.observeDelivery.bind(codeHost);
+      codeHost.observeDelivery = async (input) => {
+        if (recovering && input.number === 81)
+          throw new Error("Issue 51 delivery unavailable");
+        return observe(input);
+      };
+      operator.pause = (message) => {
+        if (message.includes("Issue 52 checks unavailable"))
+          return Promise.resolve(recovering ? "" : "s");
+        assert.match(message, /Issue 51 delivery unavailable/u);
+        revalidationPauses++;
+        return Promise.resolve("s");
+      };
+
+      const first = await fixture.run(["--issue"]);
+
+      assert.equal(first.summary.outcome, "incomplete");
+      assert.equal(first.exitCode, 1);
+      assert.deepEqual(fixture.requests, [81]);
+      assert.equal(tickets[0]!.stateReason, "completed");
+      assert.equal(tickets[1]!.state, "open");
+      if (!pending) {
+        tickets[1]!.state = "closed";
+        tickets[1]!.stateReason = "not_planned";
+      }
+      const recovery = path.join(fixture.directory, "recovery");
+      const batchFile = path.join(
+        recovery,
+        (await fs.promises.readdir(recovery)).find((file) =>
+          file.endsWith("-batch.json"),
+        )!,
+      );
+      const before = await fs.promises.readFile(batchFile, "utf8");
+      const checkpoint = JSON.parse(before) as BatchProgress;
+      assert.deepEqual(checkpoint.tickets, [51, 52]);
+      assert.equal(checkpoint.completed, undefined);
+
+      recovering = true;
+      const resumed = await fixture.run(["--issue"]);
+
+      assert.deepEqual(fixture.requests, pending ? [81, 82] : [81]);
+      assert.equal(
+        tickets[1]!.stateReason,
+        pending ? "completed" : "not_planned",
+      );
+      assert.equal(
+        resumed.summary.outcome,
+        "incomplete",
+        JSON.stringify(resumed),
+      );
+      assert.equal(resumed.exitCode, 1);
+      assert.equal(revalidationPauses, 1);
+      assert.deepEqual(
+        resumed.summary.tickets?.map(({ ticket, status }) => ({
+          ticket,
+          status,
+        })),
+        [
+          { ticket: 51, status: "incomplete" },
+          { ticket: 52, status: pending ? "completed" : "no_work" },
+        ],
+      );
+      assert.match(resumed.summary.tickets[0]!.detail, /skipped Issue #51/u);
+      assert.deepEqual(fixture.closures, pending ? [51, 52] : [51]);
+      const prs = await codeHost.listPullRequests();
+      assert.equal(prs.find((pr) => pr.number === 81)?.state, "merged");
+      assert.equal(
+        prs.find((pr) => pr.number === 82)?.state,
+        pending ? "merged" : "open",
+      );
+      assert.equal(
+        (await implementationProgress(fixture.directory, 51)).publication
+          ?.phase,
+        "delivered",
+      );
+      assert.equal(await fs.promises.readFile(batchFile, "utf8"), before);
+      assert.ok(!fixture.writes.some((write) => write.endsWith(":53")));
+      assert.deepEqual(tickets[2]!.assignees, []);
+      assert.equal(tickets[2]!.state, "open");
+      assert.deepEqual([...fixture.dispatched].sort(), [51, 52]);
+      assert.ok(
+        !notifications.some(
+          ({ notification }) =>
+            notification.type === "process" &&
+            notification.event === "batch_completed",
+        ),
+      );
+    },
+  );
 }

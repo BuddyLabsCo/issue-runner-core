@@ -22,7 +22,6 @@ import {
   sessionClosures,
 } from "../support/scripted-adapter.ts";
 import { promptAssignment } from "../support/prompt-assignment.ts";
-import type { CodeHost } from "../../src/run/contracts.ts";
 
 await test("Issue List recovery continues after delivery persisted before its maintenance association", async (t) => {
   const tickets = [51, 52].map((number) =>
@@ -218,13 +217,6 @@ for (const failed of [false, true]) {
       assert.match(message, /Issue checks unavailable/u);
       return interrupted ? "s" : "";
     };
-    const host: CodeHost = codeHost;
-    const merge = host.requestSquashMerge.bind(host);
-    const requests: number[] = [];
-    host.requestSquashMerge = (input) => {
-      requests.push(input.pullRequest.number);
-      return merge(input);
-    };
 
     const first = await fixture.run();
 
@@ -237,7 +229,7 @@ for (const failed of [false, true]) {
     assert.ok(existsSync(retained.worktree));
     assert.equal(retained.cleanup, undefined);
     const deliveredPR = delivered.publication.pullRequest!.number;
-    assert.deepEqual(requests, [deliveredPR]);
+    assert.deepEqual(fixture.requests, [deliveredPR]);
     assert.equal(tickets[0]!.stateReason, "completed");
     assert.equal(tickets[1]!.state, "open");
     assert.equal(tickets[2]!.state, "open");
@@ -276,8 +268,11 @@ for (const failed of [false, true]) {
     const prs = await codeHost.listPullRequests();
     assert.equal(prs.length, 3);
     assert.ok(prs.every((pr) => pr.state === "merged"));
-    assert.equal(requests.length, 3);
-    assert.equal(requests.filter((number) => number === deliveredPR).length, 1);
+    assert.equal(fixture.requests.length, 3);
+    assert.equal(
+      fixture.requests.filter((number) => number === deliveredPR).length,
+      1,
+    );
     assert.equal(
       fixture.dispatched.filter((number) => number === 51).length,
       1,
