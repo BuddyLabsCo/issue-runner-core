@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.0.0
+
+- perf: [issue-514] batch Windows MCP registry permission checks (#522)
+- fix: [issue-517] continue Issue Lists across successful Batches (#521)
+- fix: [issue-511] start Agent delivery timeout at dispatch (#520)
+- test: [issue-513] reduce redundant MCP integration queries (#519)
+- fix: [issue-512] isolate incomplete Batch integrations (#516)
+- fix: [issue-510] resume confirmed uncertain delivery on rerun (#515)
+- feat: [issue-496] retire legacy terminal integration (#509)
+- feat: [issue-494] respond to Pauses and end Runs over MCP (#508)
+- feat: [issue-495] notify the Adapter after workflow milestones (#507)
+- feat: [issue-492] bound Handoff recovery and correction per Assignment (#506)
+- feat: [issue-493] expose live and final Run snapshots (#505)
+- fix: [issue-491] resolve uncertain message delivery explicitly (#504)
+- feat: [issue-489] discover independent Runs through MCP (#503)
+- feat: [issue-488] scope workflow pauses and consume decisions once (#502)
+- feat: [issue-490] observe owned Sessions and isolate unexpected closure (#501)
+- feat: [issue-487] run Agent stages through a Platform Adapter (#500)
+- fix: [issue-486] finish healthy Batch members after an Issue fails (#499)
+- feat: [issue-484] separate live Run identity from checkpoint ownership (#498)
+- feat: [issue-485] expose Platform Adapter v1 contract (#497)
+- docs: [issue-477] refine Core notifications contract (#482)
+- docs: [issue-476] refine Run control and Pause contract (#481)
+- docs: [issue-475] define Core-owned Agent recovery policy (#480)
+- docs: [issue-473] define unified integration contract (#479)
+
 ## 1.0.13
 
 - chore: [issue-469] refine default Project templates (#470)
