@@ -361,12 +361,11 @@ export class NativeConversation {
           : deliver();
       }),
     );
-    this.queue = queued
-      .then(() => next)
-      .then(
-        () => undefined,
-        () => undefined,
-      );
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.queue = queued.then(() => settled);
     // An admitted deferred intent must finish persisting even on cancellation.
     const waiting =
       typeof message === "function"

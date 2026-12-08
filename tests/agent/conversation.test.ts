@@ -12,7 +12,7 @@ import {
 import { deferred } from "../support/implementation-run.ts";
 import type { AgentMessage, PlatformAdapter } from "../../src/adapter.ts";
 
-for (const decision of ["dispatch", "cancel"] as const) {
+for (const decision of ["dispatch", "cancel", "cancel-before-queue"] as const) {
   await test(
     `queued submission waits for a timed-out predecessor: ${decision}`,
     { timeout: 10_000 },
@@ -60,6 +60,7 @@ for (const decision of ["dispatch", "cancel"] as const) {
       await entered.promise;
       t.mock.timers.tick(60_000);
       await timedOut;
+      if (decision === "cancel-before-queue") conversation.revoke();
       const second = conversation.submit({
         text: "next",
         assignmentId: "assignment",
@@ -75,16 +76,19 @@ for (const decision of ["dispatch", "cancel"] as const) {
           settled = true;
         },
       );
-      t.mock.timers.tick(60_001);
-      await setImmediate();
-      assert.equal(settled, false);
+      if (decision !== "cancel-before-queue") {
+        t.mock.timers.tick(60_001);
+        await setImmediate();
+        assert.equal(settled, false);
+      }
       assert.deepEqual(
         messages.map((message) => message.text),
         ["line one\nline two\n"],
       );
-      if (decision === "cancel") {
+      if (decision !== "dispatch") {
         conversation.revoke();
         await assert.rejects(second, { name: "AbortError" });
+        await setImmediate();
         ack.resolve();
         await setImmediate();
         assert.equal(messages.length, 1);
