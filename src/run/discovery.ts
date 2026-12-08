@@ -14,6 +14,8 @@ import { RunFault, type OperationOptions } from "./operations.ts";
 import type { RunContext } from "./run.ts";
 import type { RunScope } from "./scope.ts";
 import { viewerOf } from "./viewer.ts";
+import { restoreExecution } from "./execution-recovery.ts";
+import { verifiedPublication } from "./publication-evidence.ts";
 
 export type ReadOperation = <T>(
   operation: string,
@@ -194,9 +196,79 @@ export async function eligibleIssueNumbers(input: {
   return eligible;
 }
 
+async function recoverLegacyDelivery(
+  input: Parameters<typeof selectIssueBatch>[0],
+  recorded: BatchProgress | undefined,
+  batchFile: string,
+): Promise<void> {
+  const { loaded, context, read, project, targetBranch } = input;
+  const { selector } = context.scope;
+  if (
+    !recorded?.completed ||
+    recorded.deliveredWork ||
+    recorded.documentation ||
+    selector.kind !== "issue" ||
+    !("issueList" in selector)
+  )
+    return;
+  for (const number of selector.issueList) {
+    const delivered = await read(
+      "read_completed_delivery_checkpoint",
+      `ticket:${number}`,
+      async () => {
+        try {
+          const progress = await restoreExecution({
+            file: executionCheckpointPath(
+              loaded.directory,
+              context.inputHash,
+              number,
+            ),
+            loaded,
+            project,
+            number,
+            repository: loaded.config.repository,
+            targetBranch,
+            documentation: false,
+            ownershipId: recorded.ownership_id,
+            inputHash: context.inputHash,
+            now: context.clock.now().getTime(),
+            scope: context.scope,
+          });
+          if (
+            !progress ||
+            !Array.isArray(progress.cleanup?.worktrees) ||
+            !progress.cleanup.worktrees.includes(progress.worktree)
+          )
+            return false;
+          return (
+            progress.noChange?.delivery?.phase === "delivered" ||
+            (progress.publication?.phase === "delivered" &&
+              verifiedPublication(progress).phase === "delivered")
+          );
+        } catch (error) {
+          context.operator.write(
+            `Completed Batch Issue #${number}: delivery context unavailable: ${String(error)}`,
+          );
+          return false;
+        }
+      },
+    );
+    if (!delivered) continue;
+    recorded.deliveredWork = true;
+    await read(
+      "save_batch_checkpoint",
+      batchFile,
+      () => saveProgress(batchFile, recorded),
+      { gateExemption: "persistence" },
+    );
+    return;
+  }
+}
+
 export async function selectIssueBatch(
   input: Parameters<typeof eligibleIssueNumbers>[0] & {
     targetBranch: string;
+    project: string;
     eligible?: number[];
   },
 ): Promise<{
@@ -233,6 +305,7 @@ export async function selectIssueBatch(
         targetBranch: input.targetBranch,
       })
     : undefined;
+  await recoverLegacyDelivery(input, recorded, batchFile);
   const eligible = input.eligible ?? (await eligibleIssueNumbers(input));
   const batch =
     (recorded && !recorded.completed ? recorded.tickets : undefined) ??

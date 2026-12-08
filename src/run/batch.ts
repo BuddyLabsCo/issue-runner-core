@@ -30,6 +30,7 @@ export async function runBatch(
   const trigger = loaded.config.workflow.docMaintainTriggerLabel;
   selection ??= await selectIssueBatch({
     ...input,
+    project: summary.project,
     targetBranch: summary.targetBranch,
     ...(options.issueTicket !== undefined
       ? {

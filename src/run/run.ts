@@ -375,6 +375,7 @@ async function executeProject(
       tracker,
       context: scoped,
       read,
+      project: summary.project,
       targetBranch,
       ...(eligible ? { eligible } : {}),
       ...(options.issueTicket !== undefined
