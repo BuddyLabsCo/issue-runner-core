@@ -63,7 +63,8 @@ if ($request.discovery) {
     try {
       Assert-RegistryPath @{ path = $directory; directory = $true }
       Assert-RegistryPath @{ path = [System.IO.Path]::Combine($directory, $request.discovery.filename); directory = $false }
-      $runId
+      # Get-ChildItem -Name attaches metadata in Windows PowerShell 5.1.
+      $runId.ToString()
     } catch {
       # An invalid or exited Run must not invalidate any other Run.
     }

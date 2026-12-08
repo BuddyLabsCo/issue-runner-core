@@ -2,10 +2,17 @@ import assert from "node:assert/strict";
 import childProcess, {
   type ExecFileOptionsWithStringEncoding,
 } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
-import { verifyWindowsRegistryPaths } from "../../src/adapters/windows-registry-access.ts";
+import {
+  listWindowsRegistryRuns,
+  verifyWindowsRegistryPaths,
+  windowsRegistryPaths,
+} from "../../src/adapters/windows-registry-access.ts";
 
 const registry = [
   { path: "parent", directory: true, parent: true },
@@ -17,6 +24,43 @@ const record = [
 ];
 const timeout = Object.assign(new Error("timed out"), { killed: true });
 const denied = Object.assign(new Error("unsafe path"), { code: 1 });
+
+await test(
+  "Windows registry discovery returns primitive Run IDs for zero, one and two records",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const home = await mkdtemp(join(tmpdir(), "runner-registry-discovery-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const root = join(home, ".issue-runner", "active-runs");
+    const filename = "connection.json";
+    const uuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+    await verifyWindowsRegistryPaths(windowsRegistryPaths(root, true));
+    const expected: string[] = [];
+    assert.deepEqual(
+      await listWindowsRegistryRuns(root, uuid, filename),
+      expected,
+    );
+    for (const id of [
+      "00000000-0000-0000-0000-000000000001",
+      "00000000-0000-0000-0000-000000000002",
+    ]) {
+      const directory = join(root, id);
+      const file = join(directory, filename);
+      await mkdir(directory);
+      await writeFile(file, "");
+      await verifyWindowsRegistryPaths([
+        { path: directory, directory: true, protect: true },
+        { path: file, directory: false, protect: true },
+      ]);
+      expected.push(id);
+      assert.deepEqual(
+        (await listWindowsRegistryRuns(root, uuid, filename))?.sort(),
+        expected,
+      );
+    }
+  },
+);
 
 for (const scenario of [
   {
