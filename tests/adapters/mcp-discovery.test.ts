@@ -233,6 +233,26 @@ await test(
         else await chmod(target, expectedMode);
       }
     };
+    const assertUnavailable = async () => {
+      for (const [name, args] of [
+        ["getRunStatus", {}],
+        [
+          "respondToPause",
+          { pauseId: initializing.pauses[0]!.pauseId, action: "retry" },
+        ],
+        ["endRun", {}],
+      ] as const) {
+        const result = await client.callTool({
+          name,
+          arguments: { runId: first.run.runId, ...args },
+        });
+        assert.equal(result.isError, true);
+        assert.equal(
+          (result.structuredContent as ErrorDetail | undefined)?.code,
+          "RUN_NOT_FOUND",
+        );
+      }
+    };
     for (const [target, mode] of [
       [path, 0o600],
       [join(registry, first.run.runId), 0o700],
@@ -242,12 +262,14 @@ await test(
           (await list()).map(({ run }) => run.runId),
           [second.run.runId],
         );
+        await assertUnavailable();
       });
       assert.equal((await list()).length, 2);
     }
     for (const target of [registry, join(home, ".issue-runner")]) {
       await withInsecureAccess(target, 0o700, async () => {
         assert.deepEqual(await list(), []);
+        await assertUnavailable();
         const rejected = spawnSync(
           process.execPath,
           [platform, "run", "--project", "second-project", "--issue", "7"],
