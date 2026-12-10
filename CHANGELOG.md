@@ -2,6 +2,8 @@
 
 ## 2.0.0
 
+**Breaking change:** Core now uses the Platform Adapter contract instead of the legacy terminal integration. Platform packages must implement Adapter contract version 1.
+
 - perf: [issue-514] batch Windows MCP registry permission checks (#522)
 - fix: [issue-517] continue Issue Lists across successful Batches (#521)
 - fix: [issue-511] start Agent delivery timeout at dispatch (#520)
